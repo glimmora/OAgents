@@ -110,7 +110,11 @@ class RuntimePlugin(private val context: Context) {
      */
     fun handleMethodCall(call: io.flutter.plugin.common.MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            "rootfsStatus" -> result.success(rootfsStatus())
+            // Semua method berat (I/O file, proses, jaringan) dijalankan di
+            // executor "oagents-runtime" — bukan main thread — supaya tidak
+            // memicu ANR (skill android/skills: performance/anr-audit-and-fix;
+            // rootfsStatus memindai ribuan file rootfs via dirSize()).
+            "rootfsStatus" -> executor.execute { result.success(rootfsStatus()) }
             "installRootfs" -> executor.execute { installRootfs(call.arguments, result) }
             "startServer" -> executor.execute { startServer(call.arguments, result) }
             "stopServer" -> executor.execute { stopServer(result) }

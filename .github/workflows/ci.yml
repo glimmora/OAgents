@@ -193,13 +193,18 @@ jobs:
   # Jika emulator arm64 gagal boot, job dilanjutkan dengan warning — jangan
   # gagalkan pipeline (masih tahap awal v0.1.0).
   e2e:
-    # Emulator x64: Flutter 3.24 tidak merilis SDK linux-arm64, jadi e2e
-    # dijalankan pada emulator x64 standar; pengujian tetap memakai bridge
-    # palsu (tanpa proot asli) sehingga arsitektur device tidak relevan.
-    name: e2e (emulator x64)
+    # e2e kini di runner arm64 ASLI (ubuntu-24.04-arm) + emulator arm64 KVM:
+    # APK hanya arm64-v8a sejak rilis fokus arm64, dan runner arm64 punya
+    # KVM sehingga emulator tidak lagi pakai TCG (software rendering) yang
+    # terbukti kronis: system_server mati pasca-boot ("Can't find service:
+    # package"), boot 531–634 dtk, isolate lambat — 9 lapis mitigasi
+    # (lihat docs/AUDIT.md). Boot KVM ~60–120 dtk → timeout job 40 mnt.
+    # Flutter SDK tetap x64 (Flutter 3.24 tak merilis linux-arm64) —
+    # dijalankan via qemu-user (binfmt) bawaan runner arm64 image.
+    name: e2e (emulator arm64 KVM)
     needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
     continue-on-error: true
     steps:
       - name: Checkout
@@ -231,10 +236,8 @@ jobs:
 
       # flutter_tools 3.24.5 hardcode timeout 5 DETIK untuk koneksi VM Service
       # (packages/flutter_tools/lib/src/test/integration_test_device.dart →
-      # connectToVmService(...).timeout(const Duration(seconds: 5))). Di
-      # emulator TCG tanpa KVM, handshake WebSocket sering > 5 detik sehingga
-      # e2e selalu gagal pada "Connecting to the VM Service timed out" sebelum
-      # satu test pun berjalan. Patch ke 10 menit lalu buang snapshot tool
+      # connectToVmService(...).timeout(const Duration(seconds: 5))). Jaga-jaga
+      # pada emulator lambat: patch ke 10 menit lalu buang snapshot tool
       # supaya flutter mengompilasi ulang dari source yang sudah dipatch.
       - name: Perpanjang timeout VM Service flutter_tools (5 dtk → 10 mnt)
         run: |
@@ -251,44 +254,30 @@ jobs:
 
       # e2e memakai bridge palsu (E2E_FAKE_BRIDGE=true) — tanpa rootfs asli
       # dan tanpa proot asli, lihat integration_test/app_e2e_test.dart.
-      # ANDROID_I_WANT_MY_TCG: runner tanpa KVM membuat action menambah
-      # -accel off; emulator 37.x menolak software emulation tanpa flag ini.
-      - name: Jalankan integration test di emulator (API 34 x64, TCG)
-        env:
-          ANDROID_I_WANT_MY_TCG: 'yes'
+      # Runner arm64 + KVM: emulator arm64 API 34 headless, akselerasi penuh.
+      - name: Jalankan integration test di emulator (API 34 arm64, KVM)
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          # API 34 + RAM kecil: runner tanpa KVM memakai -accel off,
-          # image ringan memperbesar peluang boot dalam batas waktu.
           api-level: 34
-          arch: x86_64
+          arch: arm64-v8a
           target: google_apis
           profile: pixel
-          # Boot TCG terukur 531–627 dtk di runner ini — beri ruang 900 dtk.
-          emulator-boot-timeout: 900
+          emulator-boot-timeout: 600
           # PENTING: android-emulator-runner menjalankan script PER BARIS
-          # (sh -c "<baris>") — kontrol alur multi-baris (do/done) tidak
-          # dijalankan sebagai satu shell dan memicu syntax error. Setiap
-          # loop/conditional harus satu baris penuh.
+          # (sh -c "<baris>") — kontrol alur multi-baris tidak dijalankan
+          # sebagai satu shell. Setiap loop/conditional harus satu baris.
           script: |
             # flutter drive (resep resmi CI integration_test): driver
             # terhubung ke VM Service dan mengirim hasil lewat service
-            # extension — TIDAK melalui package:test harness, sehingga fase
-            # loading (gradle build + install APK ~10 mnt di TCG) tidak
-            # dijatuhkan timer 12 mnt default. Batas waktu: timeout job.
+            # extension — bukan lewat package:test harness, sehingga fase
+            # loading (gradle build + install APK) tidak dijatuhkan timer
+            # 12 mnt default.
             #
-            # Bukti run e93f6b5/3a8f44f: system_server TCG kadang mati tepat
-            # setelah boot/install ("cmd: Can't find service: package") —
-            # flutter drive menyerah setelah 3 percobaan cepat (6 dtk).
-            # Mitigasi 3 lapis:
-            # 1) Pre-install APK artefak (signature sama → reinstall drive
-            #    berlangsung <1 dtk) dengan retry — system_server TCG biasanya
-            #    pulih dalam 30–60 dtk setelah crash zygote.
-            # 2) Gate: tunggu package service hidup sebelum drive.
-            # 3) Retry flutter drive maks 2x dengan jeda 90 dtk.
-            n=0; until adb install -r app-debug.apk; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "Pre-install gagal 10x — system_server tidak pulih."; exit 1; fi; echo "Pre-install percobaan $n gagal — tunggu 30 dtk."; sleep 30; done
-            until adb shell cmd package help >/dev/null 2>&1; do sleep 5; done; echo "package service siap"
-            n=0; until flutter drive --driver=test_driver/integration_test.dart --target=integration_test/app_e2e_test.dart -d emulator --dart-define=E2E_FAKE_BRIDGE=true; do n=$((n+1)); if [ "$n" -ge 2 ]; then echo "flutter drive gagal 2x — berhenti."; exit 1; fi; echo "flutter drive percobaan $n gagal — tunggu 90 dtk (system_server pulih)"; sleep 90; done
+            # KVM jauh lebih stabil; jaga-jaga tetap ada pre-install retry +
+            # gate package + retry drive (pelajaran lapis 9 lalu).
+            n=0; until adb install -r app-debug.apk; do n=$((n+1)); if [ "$n" -ge 5 ]; then echo "Pre-install gagal 5x — berhenti."; exit 1; fi; echo "Pre-install percobaan $n gagal — tunggu 15 dtk."; sleep 15; done
+            n=0; until adb shell cmd package help >/dev/null 2>&1; do n=$((n+1)); if [ "$n" -ge 24 ]; then echo "package service tak kunjung siap (120 dtk) — berhenti."; exit 1; fi; sleep 5; done; echo "package service siap"
+            n=0; until flutter drive --driver=test_driver/integration_test.dart --target=integration_test/app_e2e_test.dart -d emulator --dart-define=E2E_FAKE_BRIDGE=true; do n=$((n+1)); if [ "$n" -ge 2 ]; then echo "flutter drive gagal 2x — berhenti."; exit 1; fi; echo "flutter drive percobaan $n gagal — tunggu 60 dtk."; sleep 60; done
 
       # Ringkasan warning bila e2e bermasalah (continue-on-error membuat job
       # tidak menggagalkan pipeline — catat jelas di summary).

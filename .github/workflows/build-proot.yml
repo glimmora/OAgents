@@ -48,20 +48,50 @@ jobs:
           path: proot-src
           fetch-depth: 1
 
-      # Deps build di runner Ubuntu (arm64): clang, libarchive (opsi -R tar),
-      # libtalloc dipakai proot, libcap untuk fitur kapabilitas.
+      # Deps build di runner Ubuntu (arm64). talloc TIDAK dipakai dari paket
+      # (libtalloc.so.2 tidak ada di Android) — dibangun statis dari sumber
+      # samba-team/samba lib/talloc + lib/replace lalu di-link penuh ke proot
+      # sehingga NEEDED hanya libc.so.
       - name: Install dependencies build
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            clang libarchive-dev libtalloc-dev libcap-dev \
-            build-essential pkg-config make
+            clang build-essential pkg-config make git
 
-      - name: Build proot (CC=clang, hanya biner proot)
+      - name: Checkout samba (untuk talloc statis)
+        uses: actions/checkout@v4
+        with:
+          repository: samba-team/samba
+          path: samba-src
+          fetch-depth: 1
+
+      - name: Bangun talloc statis + proot (tanpa extension python/care)
         run: |
-          make -C proot-src/src clean >/dev/null 2>&1 || true
-          CC=clang make -C proot-src/src proot
-          file proot-src/src/proot
+          # 1) talloc statis: waf configure menghasilkan config.h, lalu dua
+          #    file C dikompilasi manual menjadi .a (terbukti di sandbox x64:
+          #    NEEDED akhir hanya libc.so).
+          cd samba-src/lib/talloc
+          ./configure --bundled-libraries=NONE >/dev/null
+          gcc -c -O2 -D__STDC_WANT_LIB_EXT1__=1 -D_GNU_SOURCE \
+            -I. -I.. -I../replace -Ibin/default talloc.c -o /tmp/talloc.o
+          gcc -c -O2 -D__STDC_WANT_LIB_EXT1__=1 -D_GNU_SOURCE \
+            -I. -I.. -Ibin/default ../replace/replace.c -o /tmp/replace.o
+          ar rcs /tmp/libtallocfull.a /tmp/talloc.o /tmp/replace.o
+          # 2) pkg-config talloc palsu: tanpa -ltalloc (sudah statis di LDFLAGS).
+          mkdir -p /tmp/fakepc
+          printf 'Name: talloc\nDescription: static\nVersion: 2.4.3\nLibs:\n' > /tmp/fakepc/talloc.pc
+          # 3) proot: tanpa extension python (libpython tidak ada di Android)
+          #    dan tanpa care.
+          make -C ../../proot-src/src clean >/dev/null 2>&1 || true
+          cd "$GITHUB_WORKSPACE/proot-src/src"
+          PKG_CONFIG_PATH=/tmp/fakepc LDFLAGS="/tmp/libtallocfull.a" \
+            WITHOUT_PYTHON=1 CARE=false CC=clang make -C . proot
+          file proot
+          readelf -d proot | grep NEEDED
+          # Pastikan TIDAK ada NEEDED libtalloc/libpython (hanya libc).
+          if readelf -d proot | grep -E 'libtalloc|libpython'; then
+            echo "ERROR: proot masih butuh lib non-Android"; exit 1
+          fi
 
       # Artefak dipakai ci.yml (job build) untuk diletakkan sebagai
       # android/app/libs/arm64-v8a/libproot.so (lihat scripts/build_proot_aarch64.sh).

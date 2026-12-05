@@ -48,11 +48,12 @@ class RuntimePlugin(private val context: Context) {
         private const val BUFFER_SIZE = 64 * 1024
 
         // env.lock terkunci — dipakai bila Dart tidak mengirim argumen.
-        // Rootfs Debian 13 arm64 (glibc) + opencode glibc arm64.
+        // Rootfs Debian 13 arm64 (glibc) v2 — APT LENGKAP (pengguna bisa
+        // memasang paket apa pun di dalam sandbox, proot fake-root "-0").
         const val DEFAULT_ROOTFS_URL =
-            "https://github.com/glimmora/OAgents/releases/download/v0.1.1/debian13-arm64-minimal.tar.gz"
+            "https://github.com/glimmora/OAgents/releases/download/v0.1.1/debian13-arm64-apt.tar.gz"
         const val DEFAULT_ROOTFS_SHA256 =
-            "21ee21288a287d9091d3907cf55d4dfdc7a9198e00d21f75da3142744b60745f"
+            "99375072a03ae3ffc5c63d734e641e81431cfafd8ef8e990c3d9797cfdf41cc4"
         const val DEFAULT_OPENCODE_URL =
             "https://github.com/anomalyco/opencode/releases/download/v2.4.1/opencode-linux-arm64.tar.gz"
         const val DEFAULT_OPENCODE_VERSION = "2.4.1"
@@ -557,8 +558,13 @@ class RuntimePlugin(private val context: Context) {
 
             stopInternal(killForcibly = false)
 
+            // "-0" fake-root: di dalam rootfs proses tampak sebagai root —
+            // diperlukan agar `apt-get install` (syarat user: sandbox bisa
+            // memasang paket apa pun untuk opencode) berjalan tanpa EPERM
+            // di dpkg. Terbukti lokal: apt install gcc/git/python3/rust OK.
             val cmd = mutableListOf(
                 proot.absolutePath,
+                "-0",
                 "-R", rootfs.absolutePath,
                 "-b", "${workDir.absolutePath}:/work",
                 "/bin/opencode",
@@ -639,6 +645,7 @@ class RuntimePlugin(private val context: Context) {
                     try {
                         val cmd = mutableListOf(
                             prootBinary()?.absolutePath ?: return@Thread,
+                            "-0",
                             "-R", rootfsDir().absolutePath,
                             "-b", "${context.filesDir.absolutePath}:/work",
                             "/bin/opencode", "serve",
@@ -782,8 +789,12 @@ class RuntimePlugin(private val context: Context) {
             val proot = prootBinary()
                 ?: throw IllegalStateException("libproot.so belum ada (build CI build-proot)")
 
+            // "-0" fake-root — sama dengan startServer: agar perintah
+            // ber-privilege (apt-get install, dpkg) bisa dijalankan user
+            // lewat execInRootfs. Memerlukan rootfs v2 (apt lengkap).
             val pb = ProcessBuilder(
                 proot.absolutePath,
+                "-0",
                 "-R", rootfsDir().absolutePath,
                 "-b", "${context.filesDir.absolutePath}:/work",
                 "/bin/sh", "-c", cmd

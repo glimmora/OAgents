@@ -10,12 +10,12 @@ PROOT_REF="master"
 OUT_DIR="android/app/libs/arm64-v8a"
 WORK_DIR="${WORK_DIR:-$(pwd)/.ci-build/proot}"
 
-# Deps build (Debian/Ubuntu runner): libarchive untuk opsi -R tar, libtalloc
-# dipakai proot, clang sebagai compiler (bawaan runner linux-arm64).
+# Deps build (Debian/Ubuntu runner): clang + gcc + make + git.
+# talloc TIDAK dari paket — dibangun statis dari sumber samba (libtalloc.so.2
+# tidak ada di Android; NEEDED akhir proot hanya libc.so).
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    git build-essential clang \
-    libarchive-dev libtalloc-dev pkg-config make
+    git build-essential clang pkg-config make
 
 # Klon sumber proot ( shallow, ref terkunci ).
 if [ ! -d "${WORK_DIR}/.git" ]; then
@@ -25,9 +25,36 @@ else
     git -C "${WORK_DIR}" checkout --force "${PROOT_REF}"
 fi
 
+# Bangun talloc statis dari sumber samba (lib/talloc + lib/replace).
+SAMBA_DIR="${SAMBA_DIR:-$(pwd)/.ci-build/samba}"
+if [ ! -d "${SAMBA_DIR}/lib/talloc" ]; then
+    git clone --depth 1 https://github.com/samba-team/samba.git "${SAMBA_DIR}"
+fi
+( cd "${SAMBA_DIR}/lib/talloc" && ./configure --bundled-libraries=NONE >/dev/null )
+gcc -c -O2 -D__STDC_WANT_LIB_EXT1__=1 -D_GNU_SOURCE \
+    -I"${SAMBA_DIR}/lib/talloc" -I"${SAMBA_DIR}/lib" \
+    -I"${SAMBA_DIR}/lib/replace" -I"${SAMBA_DIR}/lib/talloc/bin/default" \
+    "${SAMBA_DIR}/lib/talloc/talloc.c" -o /tmp/talloc.o
+gcc -c -O2 -D__STDC_WANT_LIB_EXT1__=1 -D_GNU_SOURCE \
+    -I"${SAMBA_DIR}/lib/replace" -I"${SAMBA_DIR}/lib" \
+    -I"${SAMBA_DIR}/lib/talloc/bin/default" \
+    "${SAMBA_DIR}/lib/replace/replace.c" -o /tmp/replace.o
+ar rcs /tmp/libtallocfull.a /tmp/talloc.o /tmp/replace.o
+mkdir -p /tmp/fakepc
+printf 'Name: talloc\nDescription: static\nVersion: 2.4.3\nLibs:\n' > /tmp/fakepc/talloc.pc
+
 # Bangun hanya biner proot (bukan proot - care) dengan clang.
+# WITHOUT_PYTHON=1: extension python mati (libpython tak ada di Android).
+# talloc statis via LDFLAGS — NEEDED akhir hanya libc.so.
 make -C "${WORK_DIR}/src" clean >/dev/null 2>&1 || true
-CC=clang make -C "${WORK_DIR}/src" proot
+PKG_CONFIG_PATH=/tmp/fakepc LDFLAGS="/tmp/libtallocfull.a" \
+    WITHOUT_PYTHON=1 CARE=false CC=clang make -C "${WORK_DIR}/src" proot
+
+# Verifikasi NEEDED: hanya libc yang boleh.
+if readelf -d "${WORK_DIR}/src/proot" | grep -E 'libtalloc|libpython'; then
+    echo "ERROR: proot masih butuh library non-Android" >&2
+    exit 1
+fi
 
 # Verifikasi hasil: biner proot ada dan ELF aarch64.
 BIN="${WORK_DIR}/src/proot"

@@ -77,9 +77,10 @@ jobs:
           gcc -c -O2 -D__STDC_WANT_LIB_EXT1__=1 -D_GNU_SOURCE \
             -I. -I.. -Ibin/default ../replace/replace.c -o /tmp/replace.o
           ar rcs /tmp/libtallocfull.a /tmp/talloc.o /tmp/replace.o
-          # 2) pkg-config talloc palsu: tanpa -ltalloc (sudah statis di LDFLAGS).
+          # 2) pkg-config talloc palsu: header dari sumber samba (talloc.h),
+          #    Libs kosong — talloc sudah di-link statis lewat LDFLAGS.
           mkdir -p /tmp/fakepc
-          printf 'Name: talloc\nDescription: static\nVersion: 2.4.3\nLibs:\n' > /tmp/fakepc/talloc.pc
+          printf 'Name: talloc\nDescription: static\nVersion: 2.4.3\nLibs:\nCflags: -I%s/samba-src/lib/talloc\n' "$GITHUB_WORKSPACE" > /tmp/fakepc/talloc.pc
           # 3) proot: tanpa extension python (libpython tidak ada di Android)
           #    dan tanpa care.
           make -C ../../proot-src/src clean >/dev/null 2>&1 || true

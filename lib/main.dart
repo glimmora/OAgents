@@ -3,13 +3,26 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:oagents/screens/home_screen.dart';
+import 'package:oagents/screens/self_test_screen.dart';
 import 'package:oagents/services/chat_controller.dart';
 import 'package:oagents/services/credential_store.dart';
 import 'package:oagents/services/opencode_client.dart';
 import 'package:oagents/services/runtime_bridge.dart';
 
+/// Mode uji mandiri untuk CI (emulator arm64): bila E2E_SELF_TEST=true,
+/// app membuka SelfTestScreen yang menjalankan alur fake-bridge penuh
+/// dan menampilkan hasil PASS/FAIL di layar (dibaca via uiautomator).
+/// Build APK uji: --dart-define=E2E_SELF_TEST=true (lihat ci.yml job e2e).
+const _selfTest = bool.fromEnvironment('E2E_SELF_TEST');
+
 void main() {
-  runApp(const OAgentsApp());
+  runApp(_selfTest
+      ? const MaterialApp(
+          title: 'OAgents E2E',
+          debugShowCheckedModeBanner: false,
+          home: SelfTestScreen(),
+        )
+      : const OAgentsApp());
 }
 
 /// MaterialApp OAgents: tema gelap, Provider setup, home = HomeScreen.

@@ -181,6 +181,13 @@ jobs:
       - name: Build APK debug
         run: flutter build apk --debug --dart-define=BUILD_NUMBER=${{ github.run_number }}
 
+      # APK self-test untuk e2e arm64: mode uji mandiri (SelfTestScreen)
+      # menjalankan alur fake-bridge penuh di dalam app dan menampilkan
+      # hasil E2E: ... di layar — job e2e (runner arm64) membacanya via
+      # uiautomator tanpa perlu Flutter SDK (3.24.5 tak tersedia arm64).
+      - name: Build APK self-test (E2E_SELF_TEST)
+        run: flutter build apk --debug --target=lib/main.dart --dart-define=E2E_SELF_TEST=true --dart-define=BUILD_NUMBER=${{ github.run_number }}
+
       - name: Upload APK debug
         uses: actions/upload-artifact@v4
         with:
@@ -188,74 +195,36 @@ jobs:
           path: build/app/outputs/flutter-apk/app-debug.apk
           if-no-files-found: error
 
+      - name: Upload APK self-test
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-selftest-apk
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+
   # ---------------------------------------------------------------- e2e
-  # Emulator arm64 (APK hanya arm64-v8a; runner arm64 publik untuk repo publik).
-  # Jika emulator arm64 gagal boot, job dilanjutkan dengan warning — jangan
-  # gagalkan pipeline (masih tahap awal v0.1.0).
+  # e2e v3 (arm64-native, tanpa Flutter SDK di runner arm64):
+  # APK self-test dibangun job build (x64) dengan --dart-define=
+  # E2E_SELF_TEST=true -> SelfTestScreen menjalankan alur fake-bridge
+  # penuh di dalam app (rootfsStatus, startServer, SSE chat) dan menulis
+  # baris "E2E: ..." di layar. Job ini (runner arm64 + KVM) hanya:
+  # pasang APK -> am start -> tunggu -> uiautomator dump -> grep hasil.
+  # Runner arm64 KVM dipilih karena APK kini arm64-v8a saja dan TCG x64
+  # terbukti kronis bermasalah (system_server mati pasca-boot; 9 lapis
+  # mitigasi lama, lihat docs/AUDIT.md).
   e2e:
-    # e2e kini di runner arm64 ASLI (ubuntu-24.04-arm) + emulator arm64 KVM:
-    # APK hanya arm64-v8a sejak rilis fokus arm64, dan runner arm64 punya
-    # KVM sehingga emulator tidak lagi pakai TCG (software rendering) yang
-    # terbukti kronis: system_server mati pasca-boot ("Can't find service:
-    # package"), boot 531–634 dtk, isolate lambat — 9 lapis mitigasi
-    # (lihat docs/AUDIT.md). Boot KVM ~60–120 dtk → timeout job 40 mnt.
-    # Flutter SDK tetap x64 (Flutter 3.24 tak merilis linux-arm64) —
-    # dijalankan via qemu-user (binfmt) bawaan runner arm64 image.
     name: e2e (emulator arm64 KVM)
     needs: build
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     continue-on-error: true
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Java 17 (temurin)
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: '3.24.5'
-          cache: true
-
-      # Cache paket pub — key dari hash pubspec.yaml.
-      - name: Cache pub
-        uses: actions/cache@v4
-        with:
-          path: ~/.pub-cache
-          key: pub-${{ runner.os }}-${{ hashFiles('pubspec.yaml') }}
-          restore-keys: pub-${{ runner.os }}-
-
-      - name: Pub get
-        run: flutter pub get
-
-      # flutter_tools 3.24.5 hardcode timeout 5 DETIK untuk koneksi VM Service
-      # (packages/flutter_tools/lib/src/test/integration_test_device.dart →
-      # connectToVmService(...).timeout(const Duration(seconds: 5))). Jaga-jaga
-      # pada emulator lambat: patch ke 10 menit lalu buang snapshot tool
-      # supaya flutter mengompilasi ulang dari source yang sudah dipatch.
-      - name: Perpanjang timeout VM Service flutter_tools (5 dtk → 10 mnt)
-        run: |
-          FD="${FLUTTER_ROOT:-$(dirname "$(dirname "$(which flutter)")")}"
-          ITD="$FD/packages/flutter_tools/lib/src/test/integration_test_device.dart"
-          sed -i 's/const Duration(seconds: 5),/const Duration(minutes: 10),/' "$ITD"
-          grep -q "Duration(minutes: 10)" "$ITD" || { echo "Patch VM timeout gagal — berhenti."; exit 1; }
-          rm -f "$FD/bin/cache/flutter_tools.snapshot" "$FD/bin/cache/flutter_tools.stamp"
-
-      - name: Unduh APK debug
+      - name: Unduh APK self-test
         uses: actions/download-artifact@v4
         with:
-          name: app-debug-apk
+          name: app-selftest-apk
 
-      # e2e memakai bridge palsu (E2E_FAKE_BRIDGE=true) — tanpa rootfs asli
-      # dan tanpa proot asli, lihat integration_test/app_e2e_test.dart.
-      # Runner arm64 + KVM: emulator arm64 API 34 headless, akselerasi penuh.
-      - name: Jalankan integration test di emulator (API 34 arm64, KVM)
+      - name: Jalankan self-test di emulator (API 34 arm64, KVM)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -263,21 +232,23 @@ jobs:
           target: google_apis
           profile: pixel
           emulator-boot-timeout: 600
-          # PENTING: android-emulator-runner menjalankan script PER BARIS
-          # (sh -c "<baris>") — kontrol alur multi-baris tidak dijalankan
-          # sebagai satu shell. Setiap loop/conditional harus satu baris.
+          # script per-baris (sh -c "<baris>") — loop/conditional satu baris.
           script: |
-            # flutter drive (resep resmi CI integration_test): driver
-            # terhubung ke VM Service dan mengirim hasil lewat service
-            # extension — bukan lewat package:test harness, sehingga fase
-            # loading (gradle build + install APK) tidak dijatuhkan timer
-            # 12 mnt default.
-            #
-            # KVM jauh lebih stabil; jaga-jaga tetap ada pre-install retry +
-            # gate package + retry drive (pelajaran lapis 9 lalu).
-            n=0; until adb install -r app-debug.apk; do n=$((n+1)); if [ "$n" -ge 5 ]; then echo "Pre-install gagal 5x — berhenti."; exit 1; fi; echo "Pre-install percobaan $n gagal — tunggu 15 dtk."; sleep 15; done
-            n=0; until adb shell cmd package help >/dev/null 2>&1; do n=$((n+1)); if [ "$n" -ge 24 ]; then echo "package service tak kunjung siap (120 dtk) — berhenti."; exit 1; fi; sleep 5; done; echo "package service siap"
-            n=0; until flutter drive --driver=test_driver/integration_test.dart --target=integration_test/app_e2e_test.dart -d emulator --dart-define=E2E_FAKE_BRIDGE=true; do n=$((n+1)); if [ "$n" -ge 2 ]; then echo "flutter drive gagal 2x — berhenti."; exit 1; fi; echo "flutter drive percobaan $n gagal — tunggu 60 dtk."; sleep 60; done
+            n=0; until adb install -r app-debug.apk; do n=$((n+1)); if [ "$n" -ge 5 ]; then echo "install gagal 5x — berhenti."; exit 1; fi; sleep 15; done
+            adb shell am start -W -n com.glimmora.oagents/.MainActivity | grep -E "Status|TotalTime" || true
+            adb shell sleep 20
+            adb exec-out uiautomator dump /dev/tty 2>/dev/null | grep -o 'E2E:[^&]*' | sed 's/&quot;/"/g; s/&amp;/\&/g' > /home/runner/work/OAgents/OAgents/e2e-lines.txt || true
+            cat /home/runner/work/OAgents/OAgents/e2e-lines.txt || true
+            grep -q 'E2E: selesai SEMUA-LOLOS' /home/runner/work/OAgents/OAgents/e2e-lines.txt || { echo 'HASIL: self-test TIDAK lolos'; adb exec-out screencap -p > /home/runner/work/OAgents/OAgents/e2e-fail.png || true; exit 1; }
+            echo 'HASIL: self-test lolos — semua langkah E2E hijau di emulator arm64 asli'
+
+      - name: Upload screenshot bila gagal
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-fail-screenshot
+          path: e2e-fail.png
+          if-no-files-found: ignore
 
       # Ringkasan warning bila e2e bermasalah (continue-on-error membuat job
       # tidak menggagalkan pipeline — catat jelas di summary).

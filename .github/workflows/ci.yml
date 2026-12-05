@@ -276,7 +276,19 @@ jobs:
             # extension — TIDAK melalui package:test harness, sehingga fase
             # loading (gradle build + install APK ~10 mnt di TCG) tidak
             # dijatuhkan timer 12 mnt default. Batas waktu: timeout job.
-            flutter drive --driver=test_driver/integration_test.dart --target=integration_test/app_e2e_test.dart -d emulator --dart-define=E2E_FAKE_BRIDGE=true
+            #
+            # Bukti run e93f6b5/3a8f44f: system_server TCG kadang mati tepat
+            # setelah boot/install ("cmd: Can't find service: package") —
+            # flutter drive menyerah setelah 3 percobaan cepat (6 dtk).
+            # Mitigasi 3 lapis:
+            # 1) Pre-install APK artefak (signature sama → reinstall drive
+            #    berlangsung <1 dtk) dengan retry — system_server TCG biasanya
+            #    pulih dalam 30–60 dtk setelah crash zygote.
+            # 2) Gate: tunggu package service hidup sebelum drive.
+            # 3) Retry flutter drive maks 2x dengan jeda 90 dtk.
+            n=0; until adb install -r app-debug.apk; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "Pre-install gagal 10x — system_server tidak pulih."; exit 1; fi; echo "Pre-install percobaan $n gagal — tunggu 30 dtk."; sleep 30; done
+            until adb shell cmd package help >/dev/null 2>&1; do sleep 5; done; echo "package service siap"
+            n=0; until flutter drive --driver=test_driver/integration_test.dart --target=integration_test/app_e2e_test.dart -d emulator --dart-define=E2E_FAKE_BRIDGE=true; do n=$((n+1)); if [ "$n" -ge 2 ]; then echo "flutter drive gagal 2x — berhenti."; exit 1; fi; echo "flutter drive percobaan $n gagal — tunggu 90 dtk (system_server pulih)"; sleep 90; done
 
       # Ringkasan warning bila e2e bermasalah (continue-on-error membuat job
       # tidak menggagalkan pipeline — catat jelas di summary).

@@ -1,5 +1,5 @@
 # Rilis OAgents — pemicu push tag v*.
-# Verifikasi versi tag == pubspec, build APK rilis (split-per-abi) + AAB,
+# Verifikasi versi tag == pubspec, build APK rilis (arm64-v8a saja) + AAB,
 # verifikasi tanda tangan (apksigner bila ada; fallback keytool+jarsigner),
 # lalu buat GitHub Release dengan changelog + sha256sum.
 # Semua komentar dalam bahasa Indonesia.
@@ -87,7 +87,7 @@ jobs:
         run: flutter pub get
 
       # ---- Build: APK per-ABI + AAB --------------------------------------
-      - name: Build APK rilis (split per ABI)
+      - name: Build APK rilis (arm64-v8a)
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -170,5 +170,7 @@ jobs:
           files: |
             build/app/outputs/flutter-apk/app-*-release.apk
             build/app/outputs/bundle/release/app-release.aab
+          # Catatan: split-per-abi kini hanya arm64-v8a (gradle splits) —
+          # glob di atas tetap menemukan app-arm64-v8a-release.apk saja.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

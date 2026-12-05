@@ -91,7 +91,7 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
       _error = null;
       _stage = RuntimeStage.downloading;
       _pct = 0;
-      _detail = 'Memulai pengunduhan rootfs Alpine…';
+      _detail = 'Memulai pengunduhan rootfs Debian…';
     });
     _logAdd('Pasang lingkungan dimulai.');
     try {
@@ -203,7 +203,7 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
                 : rootfs.installed
                     ? 'Terpasang — opencode ${rootfs.version.isEmpty ? '(versi terkunci)' : rootfs.version}, ${rootfs.sizeMB.toStringAsFixed(0)} MB.'
                     : 'Belum terpasang. Tekan "Pasang Lingkungan" untuk '
-                        'mengunduh & memasang rootfs Alpine + opencode.',
+                        'mengunduh & memasang rootfs Debian + opencode.',
             icon: 'runtime',
             progress: installing ? _pct : null,
           ),

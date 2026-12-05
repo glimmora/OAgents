@@ -9,11 +9,11 @@ bergantung pada lingkungan Android yang bervariasi (musl vs Bionic, path
 Termux, versi dependency). Rantai lengkap:
 
 ```
-APK OAgents (Flutter)
+APK OAgents (Flutter, arm64-v8a saja)
   └─ RuntimePlugin.kt (channel oagents/runtime)
        └─ proot (libproot.so, jniLibs arm64-v8a, build statis dari source)
-            └─ rootfs Alpine 3.20.3 aarch64 (bootstrap on-device)
-                 └─ opencode 2.4.1 linux-arm64-musl (biner resmi GitHub)
+            └─ rootfs Debian 13 arm64 (glibc, flatten, 43 MB — aset release)
+                 └─ opencode 2.4.1 linux-arm64 glibc (biner resmi GitHub)
                       └─ HTTP 127.0.0.1:4096 (serve --hostname 127.0.0.1)
 ```
 
@@ -82,7 +82,7 @@ diuji manual pada perangkat arm64.
 ## 5. Known limitations
 
 - Emulator x86_64 TCG lambat (software rendering): e2e butuh ~35–50 mnt.
-- opencode hanya untuk arm64 (biner musl aarch64); arsitektur lain perlu
-  penambahan asset di `env/env.lock` + build-proot per ABI.
+- Rilis fokus arm64-v8a saja (per permintaan); arsitektur lain perlu asset
+  tambahan di `env/env.lock` + build-proot per ABI.
 - `docs/BRIDGE_CONTRACT.md` adalah kontrak kanal — perubahan method channel
   wajib memperbarui kontrak + test kedua sisi.

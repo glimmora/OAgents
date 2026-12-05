@@ -19,8 +19,9 @@ class RuntimeBridge {
   /// Menyimpan kredensial untuk disuntik sebagai env saat [startServer].
   CredentialStore? credentials;
 
-  /// Versi opencode + URL unduhan diambil dari env.lock oleh Kotlin;
-  /// Dart hanya meneruskan bila pengguna menggantinya.
+  /// Versi opencode + URL unduhan: default terkunci di Kotlin (env.lock —
+  /// rootfs Debian 13 arm64 + opencode glibc 2.4.1); Dart hanya meneruskan
+  /// bila pengguna menggantinya (mirror/proksi).
   static const int defaultPort = 4096;
 
   // ---------------------------------------------------------------- status

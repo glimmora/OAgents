@@ -2,7 +2,7 @@
 
 Aplikasi Android agent AI dengan **opencode CLI** sebagai engine — bukan provider AI tertanam.
 
-Aplikasi memasang lingkungan Linux (rootfs Alpine arm64 + proot) di penyimpanan internal, menjalankan `opencode serve` sebagai proses latar, dan menjadi klien grafisnya (REST API + SSE). Semua provider/model dikonfigurasi lewat opencode; API key disimpan aman di Android Keystore dan disuntik sebagai env.
+Aplikasi memasang lingkungan Linux (rootfs Debian 13 arm64 + proot) di penyimpanan internal, menjalankan `opencode serve` sebagai proses latar, dan menjadi klien grafisnya (REST API + SSE). Semua provider/model dikonfigurasi lewat opencode; API key disimpan aman di Android Keystore dan disuntik sebagai env.
 
 > Status: pengembangan awal (v0.1.0). Pipeline CI/CD di GitHub Actions — tanpa build lokal.
 
@@ -13,7 +13,7 @@ UI Flutter (chat, sesi, kartu izin inline — tanpa snackbar/popup teks)
       └─ Kotlin: proot -R rootfs + opencode serve (127.0.0.1:4096)
           └─ REST/SSE → docs/OPENCODE_CLIENT_CONTRACT.md
 ```
-Lingkungan: rootfs **Alpine** (musl — biner opencode `linux-arm64-musl`) via **proot**; detail versi terkunci di `env/env.lock`.
+Lingkungan: rootfs **Debian 13** (glibc — biner opencode `linux-arm64`) via **proot**; rilis **arm64-v8a saja**; detail versi terkunci di `env/env.lock` (SHA256 rootfs diverifikasi on-device).
 
 ## Pengembangan
 - `flutter run` — aplikasi; bootstrap runtime otomatis saat pertama kali.

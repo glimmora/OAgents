@@ -105,13 +105,15 @@ android {
 
     // ---- Split per ABI ----------------------------------------------------
     // flutter build apk --split-per-abi mengirim -Psplit-per-abi=true;
-    // buat APK per ABI (arm64-v8a, armeabi-v7a, x86_64) + universal.
+    // OAgents hanya arm64-v8a (proot/opencode/rootfs arm64) — armeabi-v7a
+    // dan x86_64 tidak didukung lagi, universal dimatikan supaya APK
+    // tidak membawa native lib ABI lain.
     splits {
         abi {
             isEnable = gradle.startParameter.projectProperties["split-per-abi"] == "true"
             reset()
-            include("armeabi-v7a", "arm64-v8a", "x86_64")
-            isUniversalApk = true
+            include("arm64-v8a")
+            isUniversalApk = false
         }
     }
 

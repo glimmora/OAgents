@@ -47,6 +47,16 @@ class RuntimePlugin(private val context: Context) {
         private const val READ_CHUNK = 16 * 1024
         private const val BUFFER_SIZE = 64 * 1024
 
+        // env.lock terkunci — dipakai bila Dart tidak mengirim argumen.
+        // Rootfs Debian 13 arm64 (glibc) + opencode glibc arm64.
+        const val DEFAULT_ROOTFS_URL =
+            "https://github.com/glimmora/OAgents/releases/download/v0.1.1/debian13-arm64-minimal.tar.gz"
+        const val DEFAULT_ROOTFS_SHA256 =
+            "21ee21288a287d9091d3907cf55d4dfdc7a9198e00d21f75da3142744b60745f"
+        const val DEFAULT_OPENCODE_URL =
+            "https://github.com/anomalyco/opencode/releases/download/v2.4.1/opencode-linux-arm64.tar.gz"
+        const val DEFAULT_OPENCODE_VERSION = "2.4.1"
+
         /**
          * PID dari [Process], portabel lintas level API: java.lang.Process.pid()
          * hanya backport runtime di Android 14+ dan tidak ada di android.jar
@@ -174,30 +184,26 @@ class RuntimePlugin(private val context: Context) {
     }
 
     // --- installRootfs -----------------------------------------------------
-    // arg: {rootfsUrl, opencodeUrl, version}
+    // arg: {rootfsUrl, opencodeUrl, version, rootfsSha256}
     // stage: downloading(0-100) -> verifying(100) -> extracting(0-100) -> installing(100)
     // hasil akhir sebagai balasan method: {ok, stage, detail} — sesuai kontrak,
     // event progress dipancarkan selama proses berjalan.
     private fun installRootfs(arg: Any?, result: MethodChannel.Result) {
         try {
             val args = arg?.let { JSONObject(arg.toString()) } ?: JSONObject()
-            val rootfsUrl = args.optString("rootfsUrl")
-            val opencodeUrl = args.optString("opencodeUrl")
-            val version = args.optString("version", "")
-            if (rootfsUrl.isEmpty() || opencodeUrl.isEmpty()) {
-                result.success(JSONObject()
-                    .put("ok", false)
-                    .put("stage", "downloading")
-                    .put("detail", "argumen rootfsUrl/opencodeUrl kosong")
-                    .toString())
-                return
-            }
+            // Default = env.lock terkunci (rootfs Debian 13 arm64 + opencode
+            // glibc). Dart boleh mengirim URL pengganti (mis. mirror) — tanpa
+            // argumen sama sekali pun tetap jalan (bug lama: arg kosong ditolak).
+            val rootfsUrl = args.optString("rootfsUrl", DEFAULT_ROOTFS_URL)
+            val opencodeUrl = args.optString("opencodeUrl", DEFAULT_OPENCODE_URL)
+            val version = args.optString("version", DEFAULT_OPENCODE_VERSION)
+            val expectedSha = args.optString("rootfsSha256", DEFAULT_ROOTFS_SHA256)
 
             val rootfs = File(context.filesDir, ROOTFS_DIR_NAME)
             if (rootfs.exists()) deleteRecursively(rootfs)
             if (!rootfs.mkdirs()) throw IOException("gagal membuat ${rootfs.path}")
 
-            // 1) Unduh rootfs Alpine + biner opencode (progress dibagi dua).
+            // 1) Unduh rootfs Debian + biner opencode (progress dibagi dua).
             emitProgress("downloading", 0, "mengunduh rootfs $rootfsUrl")
             val rootfsTar = File(rootfs.parentFile, "rootfs-download.tar.gz")
             downloadToFile(rootfsUrl, rootfsTar) { pct ->
@@ -211,13 +217,20 @@ class RuntimePlugin(private val context: Context) {
                 emitProgress("downloading", 50 + pct / 2, "opencode ${pct}%")
             }
 
-            // 2) Verifikasi ukuran (sha256 opsional; rootfs sha256 tersedia via
-            //    rootfsUrl + ".sha256" jika mirror menyediakan).
+            // 2) Verifikasi ukuran + SHA256 rootfs (hash env.lock; integritas
+            //    penuh sebelum ekstraksi — rootfs dari internet tidak dipercaya).
             emitProgress("verifying", 0, "memverifikasi unduhan")
             if (rootfsTar.length() == 0L || opencodeTar.length() == 0L) {
                 throw IOException("unduhan kosong (rootfs=${rootfsTar.length()}, opencode=${opencodeTar.length()})")
             }
-            emitProgress("verifying", 100, "ukuran unduhan valid")
+            if (expectedSha.isNotEmpty()) {
+                val actual = sha256Hex(rootfsTar)
+                if (!actual.equals(expectedSha, ignoreCase = true)) {
+                    rootfsTar.delete(); opencodeTar.delete()
+                    throw IOException("SHA256 rootfs tak cocok: $actual != $expectedSha")
+                }
+            }
+            emitProgress("verifying", 100, "unduhan valid${if (expectedSha.isNotEmpty()) " (SHA256 cocok)" else ""}")
 
             // 3) Ekstrak rootfs tar.gz ke filesDir/rootfs.
             emitProgress("extracting", 0, "mengekstrak rootfs tar.gz")
@@ -376,6 +389,20 @@ class RuntimePlugin(private val context: Context) {
     }
 
     private fun pad512(size: Long): Long = if (size == 0L) 0L else ((size + 511) / 512) * 512
+
+    /** SHA256 file sebagai hex — dipakai verifikasi rootfs unduhan. */
+    private fun sha256Hex(file: File): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(READ_CHUNK)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
 
     private fun readFully(input: java.io.InputStream, buf: ByteArray): Int {
         var off = 0

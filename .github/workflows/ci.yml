@@ -219,15 +219,39 @@ jobs:
     timeout-minutes: 40
     continue-on-error: true
     env:
-      # Runner ubuntu-24.04-arm TIDAK men-set ANDROID_HOME (beda dari x64)
-      # — tanpa ini android-emulator-runner memanggil "undefined/adb".
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      # Image arm64 TIDAK menyertakan Android SDK (berbeda dari x64 —
+      # bukti log fb3edd1 "undefined/adb", log 4529e8d "EACCES mkdir
+      # /usr/local/lib/android"). SDK dipasang di $HOME yang dapat
+      # ditulis oleh user runner; env ini dipakai semua langkah job.
+      ANDROID_HOME: ${{ runner.temp }}/android-sdk
+      ANDROID_SDK_ROOT: ${{ runner.temp }}/android-sdk
     steps:
       - name: Unduh APK self-test
         uses: actions/download-artifact@v4
         with:
           name: app-selftest-apk
+
+      # cmdline-tools + paket yang dibutuhkan android-emulator-runner:
+      # platform-tools (adb), platforms;android-34, system-image arm64,
+      # emulator, build-tools (untuk avdmanager/sdkmanager).
+      - name: Pasang Android SDK (arm64 image tanpa SDK)
+        run: |
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          CT="$ANDROID_HOME/cmdline-tools/latest"
+          curl -sL --retry 3 -o /tmp/cmdline-tools.zip \
+            "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/ct
+          mv /tmp/ct/cmdline-tools "$CT"
+          yes | "$CT/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$CT/bin/sdkmanager" > /dev/null 2>&1 <<EOF
+          platform-tools
+          platforms;android-34
+          build-tools;34.0.0
+          emulator
+          system-images;android-34;google_apis;arm64-v8a
+          EOF
+          "$ANDROID_HOME/emulator/emulator" -version | head -1 || true
+          echo "SDK siap di $ANDROID_HOME"
 
       - name: Jalankan self-test di emulator (API 34 arm64, KVM)
         uses: reactivecircus/android-emulator-runner@v2

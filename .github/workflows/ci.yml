@@ -259,8 +259,8 @@ jobs:
             n=0; until adb install -r app-release.apk; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "install gagal 10x — system_server tidak pulih."; exit 1; fi; echo "install percobaan $n gagal — tunggu 30 dtk."; sleep 30; done; echo "APK terpasang"
             adb shell am start -W -n com.glimmora.oagents/.MainActivity | grep -E "Status|TotalTime" || true
             adb shell sleep 30
-            n=0; until adb logcat -d 2>/dev/null | grep -q "E2E: selesai"; do n=$((n+1)); if [ "$n" -ge 12 ]; then echo "logcat tak kunjung berisi E2E — berhenti."; exit 1; fi; echo "self-test belum selesai percobaan $n — tunggu 30 dtk."; sleep 30; adb shell am start -W -n com.glimmora.oagents/.MainActivity >/dev/null 2>&1 || true; done
-            adb logcat -d 2>/dev/null | grep "flutter: " | sed 's/^.*flutter: //' | grep '^E2E: ' > /home/runner/work/OAgents/OAgents/e2e-lines.txt || true
+            n=0; until adb logcat -d -s OAgentsE2E 2>/dev/null | grep -q "E2E: selesai"; do n=$((n+1)); if [ "$n" -ge 12 ]; then echo "logcat tak kunjung berisi E2E — berhenti."; exit 1; fi; echo "self-test belum selesai percobaan $n — tunggu 30 dtk."; sleep 30; adb shell am start -W -n com.glimmora.oagents/.MainActivity >/dev/null 2>&1 || true; done
+            adb logcat -d -s OAgentsE2E 2>/dev/null | sed 's/^.*OAgentsE2E: //' > /home/runner/work/OAgents/OAgents/e2e-lines.txt || true
             cat /home/runner/work/OAgents/OAgents/e2e-lines.txt || true
             grep -q 'E2E: selesai SEMUA-LOLOS' /home/runner/work/OAgents/OAgents/e2e-lines.txt || { echo 'HASIL: self-test TIDAK lolos'; adb exec-out screencap -p > /home/runner/work/OAgents/OAgents/e2e-fail.png || true; exit 1; }
             echo 'HASIL: self-test lolos — semua langkah E2E hijau di emulator TCG'

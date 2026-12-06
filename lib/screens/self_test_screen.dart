@@ -38,14 +38,27 @@ class _SelfTestScreenState extends State<SelfTestScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _run());
   }
 
+  /// Tulis baris hasil ke TIGA kanal keluaran:
+  /// (a) teks di layar (uiautomator — butuh UI idle);
+  /// (b) [E2ELogPlugin] via MethodChannel 'oagents/e2elog' → Log.i tag
+  ///     'OAgentsE2E' — SELALU masuk logcat di mode build apa pun
+  ///     (debug maupun release-AOT). Ini kanal utama yang dibaca CI.
+  /// (c) debugPrint — hanya efektif di mode debug (engine release tidak
+  ///     mem-forward stdout ke logcat; bukti run d0035ac: 0 baris 'flutter:').
+  Future<void> _logNative(String line) async {
+    try {
+      await const MethodChannel('oagents/e2elog').invokeMethod('log', line);
+    } catch (_) {
+      // Channel tak terdaftar (build produksi) — abaikan.
+    }
+  }
+
   void _log(String line) {
     // Prefix 'E2E:' agar mudah digrep.
-    // DUA kanal keluaran: (a) teks di layar — dibaca via uiautomator dump
-    // (butuh UI idle, sering tak tercapai di emulator TCG yang lambat —
-    // bukti run 14eced0/5e6fe3a: dump kosong 10x); (b) logcat via
-    // debugPrint — dibaca `adb logcat -d` TANPA syarat UI idle.
-    debugPrint('E2E: $line');
-    if (mounted) setState(() => _lines.add('E2E: $line'));
+    final full = 'E2E: $line';
+    _logNative(full);
+    debugPrint(full);
+    if (mounted) setState(() => _lines.add(full));
   }
 
   Future<void> _run() async {

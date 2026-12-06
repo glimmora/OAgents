@@ -16,5 +16,8 @@ class MainActivity : FlutterActivity() {
         val runtime = RuntimePlugin(applicationContext)
         runtime.register(flutterEngine)
         HttpProxyPlugin(applicationContext, runtime).register(flutterEngine)
+        // Channel logcat self-test (E2E_SELF_TEST) — Log.i native selalu
+        // masuk logcat di release-AOT, tidak seperti debugPrint Dart.
+        E2ELogPlugin().register(flutterEngine)
     }
 }

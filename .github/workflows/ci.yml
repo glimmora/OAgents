@@ -234,8 +234,12 @@ jobs:
       # cmdline-tools + paket yang dibutuhkan android-emulator-runner:
       # platform-tools (adb), platforms;android-34, system-image arm64,
       # emulator, build-tools (untuk avdmanager/sdkmanager).
+      # CATATAN: heredoc di dalam run:| pernah membuat GitHub menolak
+      # workflow SEBELUM job jalan (run 8c33f4e: created==updated=failure,
+      # total_count jobs = 0) — semua argumen sdkmanager inline satu baris.
       - name: Pasang Android SDK (arm64 image tanpa SDK)
         run: |
+          set -e
           mkdir -p "$ANDROID_HOME/cmdline-tools"
           CT="$ANDROID_HOME/cmdline-tools/latest"
           curl -sL --retry 3 -o /tmp/cmdline-tools.zip \
@@ -243,13 +247,7 @@ jobs:
           unzip -q /tmp/cmdline-tools.zip -d /tmp/ct
           mv /tmp/ct/cmdline-tools "$CT"
           yes | "$CT/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
-          "$CT/bin/sdkmanager" > /dev/null 2>&1 <<EOF
-          platform-tools
-          platforms;android-34
-          build-tools;34.0.0
-          emulator
-          system-images;android-34;google_apis;arm64-v8a
-          EOF
+          "$CT/bin/sdkmanager" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "emulator" "system-images;android-34;google_apis;arm64-v8a" > /dev/null
           "$ANDROID_HOME/emulator/emulator" -version | head -1 || true
           echo "SDK siap di $ANDROID_HOME"
 

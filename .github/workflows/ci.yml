@@ -245,9 +245,13 @@ jobs:
           profile: pixel
           emulator-boot-timeout: 900
           # script per-baris (sh -c "<baris>") — loop/conditional satu baris.
+          # CATATAN: gate 'cmd package help' DIHAPUS — bukti run 4f7ce31:
+          # install SUCCESS di 04:26:54 tapi gate polling cmd package 24x
+          # justru membebani system_server sekarat hingga mati total di
+          # 04:29. Install sukses sendiri sudah bukti package service hidup
+          # (install = operasi package manager penuh). Langsung am start.
           script: |
-            n=0; until adb install -r app-debug.apk; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "install gagal 10x — system_server tidak pulih."; exit 1; fi; echo "install percobaan $n gagal — tunggu 30 dtk."; sleep 30; done
-            n=0; until adb shell cmd package help >/dev/null 2>&1; do n=$((n+1)); if [ "$n" -ge 24 ]; then echo "package service tak kunjung siap (120 dtk) — berhenti."; exit 1; fi; sleep 5; done; echo "package service siap"
+            n=0; until adb install -r app-debug.apk; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "install gagal 10x — system_server tidak pulih."; exit 1; fi; echo "install percobaan $n gagal — tunggu 30 dtk."; sleep 30; done; echo "APK terpasang"
             adb shell am start -W -n com.glimmora.oagents/.MainActivity | grep -E "Status|TotalTime" || true
             adb shell sleep 30
             n=0; until adb exec-out uiautomator dump /dev/tty 2>/dev/null | grep -q "E2E:"; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "dump tak kunjung berisi E2E — berhenti."; exit 1; fi; echo "dump kosong percobaan $n — tunggu 30 dtk."; sleep 30; adb shell am start -W -n com.glimmora.oagents/.MainActivity >/dev/null 2>&1 || true; done

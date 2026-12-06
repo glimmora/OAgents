@@ -233,6 +233,10 @@ jobs:
           name: app-selftest-apk
 
       - name: Jalankan self-test di emulator (API 34 x86_64, TCG)
+        # ANDROID_I_WANT_MY_TCG di env STEP (bukan dalam with: — action
+        # tidak punya input 'env'; run 5d77ad9: "A mapping was not expected").
+        env:
+          ANDROID_I_WANT_MY_TCG: 'yes'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -240,8 +244,6 @@ jobs:
           target: google_apis
           profile: pixel
           emulator-boot-timeout: 900
-          env:
-            ANDROID_I_WANT_MY_TCG: 'yes'
           # script per-baris (sh -c "<baris>") — loop/conditional satu baris.
           script: |
             n=0; until adb install -r app-debug.apk; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "install gagal 10x — system_server tidak pulih."; exit 1; fi; echo "install percobaan $n gagal — tunggu 30 dtk."; sleep 30; done

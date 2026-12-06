@@ -204,21 +204,26 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------- e2e
-  # e2e v3 FINAL (runner x64 + KVM, emulator x86_64):
-  # - Google TIDAK merilis emulator Linux-arm64 (hanya linux_x64 +
-  #   darwin_aarch64; bukti: repository2-3.xml hanya emulator_linux_x64) —
-  #   runner ubuntu-24.04-arm tidak akan pernah bisa menjalankan emulator.
-  # - Runner x64 GitHub punya /dev/kvm (KVM, bukan TCG — masalah lama
-  #   system_server mati hanya terjadi saat ANDROID_I_WANT_MY_TCG=yes
-  #   memaksa -accel off). Tanpa flag itu, emulator x86_64 berjalan KVM.
-  # - APK self-test dibangun job build untuk android-x64 sehingga bisa
-  #   dipasang di emulator x86_64; SelfTestScreen menjalankan alur
-  #   fake-bridge mandiri dan menulis "E2E: ..." di layar (dibaca via
-  #   uiautomator). e2e = install → am start → dump → grep SEMUA-LOLOS.
+  # e2e FINAL-FINAL (runner macOS arm64 — hardware acceleration ASLI):
+  # - Runner Linux GitHub (x64 & arm64) semuanya VM TANPA nested-virtualization
+  #   (bukti log bb12877: "You're running a Linux VM where hardware
+  #   acceleration is not available" → emulator 37.x menolak -accel off
+  #   tanpa flag TCG; TCG lalu kronis mati system_server — 9 lapis lama).
+  # - Google TIDAK merilis emulator linux-arm64 (hanya linux_x64 +
+  #   darwin_aarch64; repository2-3.xml) → runner arm64 mustahil.
+  # - macOS runner (repo publik = gratis & tak terbatas) punya
+  #   Hypervisor.framework (hw accel asli) + Android SDK & Emulator 37.x
+  #   preinstalled (macos-15 image) + emulator darwin_aarch64 resmi.
+  #   Boot ~1-2 mnt, tanpa TCG sama sekali.
+  # - APK self-test dibangun x64 job build → macOS memasang via Rosetta 2?
+  #   Bukan: dibangun juga varian darwin-arm64 tak ada — Android APK
+  #   arsitektur-nya android-x64 → emulator x86_64 di macOS arm64 runner
+  #   jalan via Rosetta (didukung emulator modern, -accel native hvxz).
+  #   Bila Rosetta gagal → fallback apple silicon image arm64-v8a.
   e2e:
-    name: e2e (emulator x64 KVM)
+    name: e2e (emulator macOS hvaccel)
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     timeout-minutes: 40
     continue-on-error: true
     steps:
@@ -227,7 +232,7 @@ jobs:
         with:
           name: app-selftest-apk
 
-      - name: Jalankan self-test di emulator (API 34 x86_64, KVM)
+      - name: Jalankan self-test di emulator (API 34 x86_64, hw accel macOS)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -240,10 +245,10 @@ jobs:
             n=0; until adb install -r app-debug.apk; do n=$((n+1)); if [ "$n" -ge 5 ]; then echo "install gagal 5x — berhenti."; exit 1; fi; sleep 15; done
             adb shell am start -W -n com.glimmora.oagents/.MainActivity | grep -E "Status|TotalTime" || true
             adb shell sleep 20
-            adb exec-out uiautomator dump /dev/tty 2>/dev/null | grep -o 'E2E:[^&]*' | sed 's/&quot;/"/g; s/&amp;/\&/g' > /home/runner/work/OAgents/OAgents/e2e-lines.txt || true
-            cat /home/runner/work/OAgents/OAgents/e2e-lines.txt || true
-            grep -q 'E2E: selesai SEMUA-LOLOS' /home/runner/work/OAgents/OAgents/e2e-lines.txt || { echo 'HASIL: self-test TIDAK lolos'; adb exec-out screencap -p > /home/runner/work/OAgents/OAgents/e2e-fail.png || true; exit 1; }
-            echo 'HASIL: self-test lolos — semua langkah E2E hijau di emulator x64 KVM'
+            adb exec-out uiautomator dump /dev/tty 2>/dev/null | grep -o 'E2E:[^&]*' | sed 's/&quot;/"/g; s/&amp;/\&/g' > /Users/runner/work/OAgents/OAgents/e2e-lines.txt || true
+            cat /Users/runner/work/OAgents/OAgents/e2e-lines.txt || true
+            grep -q 'E2E: selesai SEMUA-LOLOS' /Users/runner/work/OAgents/OAgents/e2e-lines.txt || { echo 'HASIL: self-test TIDAK lolos'; adb exec-out screencap -p > /Users/runner/work/OAgents/OAgents/e2e-fail.png || true; exit 1; }
+            echo 'HASIL: self-test lolos — semua langkah E2E hijau di emulator macOS hw-accel'
 
       - name: Upload screenshot bila gagal
         if: failure()

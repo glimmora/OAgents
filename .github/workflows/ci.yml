@@ -181,13 +181,15 @@ jobs:
       - name: Build APK debug
         run: flutter build apk --debug --dart-define=BUILD_NUMBER=${{ github.run_number }}
 
-      # APK self-test untuk e2e arm64: mode uji mandiri (SelfTestScreen)
-      # APK self-test untuk e2e (runner x64 + emulator x86_64 KVM): dibangun
-      # untuk android-x64 (target-platform) sehingga bisa dipasang di
-      # emulator x86_64 — SelfTestScreen menjalankan alur fake-bridge penuh
-      # dan menampilkan hasil E2E: ... di layar, dibaca via uiautomator.
-      - name: Build APK self-test (E2E_SELF_TEST, x64 utk emulator TCG)
-        run: flutter build apk --debug --target-platform android-x64 --target=lib/main.dart --dart-define=E2E_SELF_TEST=true --dart-define=BUILD_NUMBER=${{ github.run_number }}
+      # APK self-test untuk e2e (runner x64 + emulator x86_64 TCG): dibangun
+      # RELEASE-AOT android-x64 — bukti run 14eced0: am start APK DEBUG
+      # (Flutter JIT) menghasilkan "Status: timeout" (cold-start JIT di TCG
+      # tak pernah selesai) + dump kosong 10x. AOT start dalam hitungan
+      # detik bahkan di TCG. Release tanpa KEYSTORE_* env → signing jatuh ke
+      # debugPinned (keystore debug deterministik di-repo, app/debug/) —
+      # cocok dengan keystore runner e2e, installable di emulator.
+      - name: Build APK self-test (E2E_SELF_TEST, x64 release-AOT)
+        run: flutter build apk --release --no-shrink --target-platform android-x64 --target=lib/main.dart --dart-define=E2E_SELF_TEST=true --dart-define=BUILD_NUMBER=${{ github.run_number }}
 
       - name: Upload APK debug
         uses: actions/upload-artifact@v4

@@ -114,14 +114,36 @@ class RuntimePlugin(private val context: Context) {
             // executor "oagents-runtime" — bukan main thread — supaya tidak
             // memicu ANR (skill android/skills: performance/anr-audit-and-fix;
             // rootfsStatus memindai ribuan file rootfs via dirSize()).
-            "rootfsStatus" -> executor.execute { result.success(rootfsStatus()) }
-            "installRootfs" -> executor.execute { installRootfs(call.arguments, result) }
-            "startServer" -> executor.execute { startServer(call.arguments, result) }
-            "stopServer" -> executor.execute { stopServer(result) }
-            "serverStatus" -> executor.execute { serverStatus(result) }
-            "execInRootfs" -> executor.execute { execInRootfs(call.arguments, result) }
-            "httpProxy" -> executor.execute { httpProxy(call.arguments, result) }
+            // safe(): bila implementasi melempar SEBELUM result terkirim,
+            // kirim result.error — tanpa ini Future Dart tidak pernah
+            // resolve dan layar macet di status "Memeriksa…" (audit sesi
+            // 2026-12-06 Temuan 3).
+            "rootfsStatus" -> executor.execute(safe(call, result) { result.success(rootfsStatus()) })
+            "installRootfs" -> executor.execute(safe(call, result) { installRootfs(call.arguments, result) })
+            "startServer" -> executor.execute(safe(call, result) { startServer(call.arguments, result) })
+            "stopServer" -> executor.execute(safe(call, result) { stopServer(result) })
+            "serverStatus" -> executor.execute(safe(call, result) { serverStatus(result) })
+            "execInRootfs" -> executor.execute(safe(call, result) { execInRootfs(call.arguments, result) })
+            "httpProxy" -> executor.execute(safe(call, result) { httpProxy(call.arguments, result) })
             else -> result.notImplemented()
+        }
+    }
+
+    /** Bungkus eksekusi executor dengan try/catch → result.error. */
+    private fun safe(
+        call: io.flutter.plugin.common.MethodCall,
+        result: MethodChannel.Result,
+        block: () -> Unit,
+    ): Runnable = Runnable {
+        try {
+            block()
+        } catch (t: Throwable) {
+            Log.e(TAG, "channel ${call.method} gagal", t)
+            try {
+                result.error("RUNTIME_ERROR", t.message ?: t.javaClass.simpleName, null)
+            } catch (_: IllegalStateException) {
+                // Result sudah dikirim lebih dulu — abaikan.
+            }
         }
     }
 

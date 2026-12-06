@@ -1,4 +1,7 @@
+import 'dart:ui' show PlatformDispatcher;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -15,7 +18,31 @@ import 'package:oagents/services/runtime_bridge.dart';
 /// Build APK uji: --dart-define=E2E_SELF_TEST=true (lihat ci.yml job e2e).
 const _selfTest = bool.fromEnvironment('E2E_SELF_TEST');
 
+/// Crash diagnostik: engine Flutter release-AOT TIDAK meneruskan stdout/
+/// uncaught error ke logcat (bukti run d0035ac: 0 baris 'flutter:').
+/// Semua crash Dart dikirim via E2ELogPlugin native (Log.i tag
+/// 'OAgentsE2E', prefix CRASH:) sehingga bisa dibaca:
+///   adb logcat -d -s OAgentsE2E AndroidRuntime
+final MethodChannel _crashChannel = const MethodChannel('oagents/e2elog');
+
+void _logCrash(String line) {
+  try {
+    _crashChannel.invokeMethod<void>('log', 'CRASH: $line').catchError((_) {});
+  } catch (_) {
+    // Channel belum siap / tidak terdaftar — jangan pernah melempar dari
+    // handler error (bahaya recursive crash).
+  }
+}
+
 void main() {
+  FlutterError.onError = (details) {
+    _logCrash('FlutterError: ${details.exceptionAsString()}');
+    FlutterError.presentError(details);
+  };
+  PlatformDispatcher.instance.onError = (error, stackTrace) {
+    _logCrash('Uncaught: $error');
+    return true;
+  };
   runApp(_selfTest
       ? const MaterialApp(
           title: 'OAgents E2E',

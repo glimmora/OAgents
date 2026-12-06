@@ -35,3 +35,14 @@
 # Catatan: file .so di jniLibs tidak diproses R8 sama sekali (R8 hanya
 # bekerja pada class Java/Kotlin); packagingOptions jniLibs di
 # build.gradle.kts yang menjaga agar libproot.so terbundel utuh.
+
+# flutter_secure_storage 9.2.2 (dipakai CredentialStore saat "Mulai
+# Server"): stack EnryptedPreferences/DataStore + Tink AES-GCM rapuh
+# terhadap R8 full mode — korban klasik "debug jalan, release crash".
+# Audit sesi 2026-12-06 Temuan 4: tidak ada consumer rules yang
+# terverifikasi → keep eksplisit.
+-keep class com.it_nomads.fluttersecurestorage.** { *; }
+-keep class com.google.crypto.tink.** { *; }
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn com.google.api.client.**
+-dontwarn org.joda.time.**

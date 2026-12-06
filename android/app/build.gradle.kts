@@ -119,9 +119,16 @@ android {
 
     // libproot.so dibundel manual dari libs/arm64-v8a — pastikan tidak
     // di-strip/di-repack oleh AGP.
+    //
+    // useLegacyPackaging WAJIB true: proot dieksekusi sebagai PROSES
+    // (ProcessBuilder.exec dari nativeLibraryDir, RuntimePlugin.prootBinary),
+    // bukan di-dlopen. Dengan useLegacyPackaging=false, extractNativeLibs
+    // =false → .so tidak pernah diekstrak ke disk → nativeLibraryDir kosong
+    // → startServer selalu gagal "libproot.so belum ada" di SEMUA perangkat
+    // fisik (bukti audit sesi 2026-12-06; v0.1.2 kena bug ini).
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            useLegacyPackaging = true
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"

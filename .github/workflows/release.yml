@@ -87,29 +87,25 @@ jobs:
         run: flutter pub get
 
       # ---- Build: APK per-ABI + AAB --------------------------------------
+      # Bukti run gagal v0.1.2 (47624387084): "Gradle build failed to
+      # produce an .apk file" — tanpa --target-platform, flutter tool
+      # membangun 3 ABI default & mencari 3 APK, tapi gradle splits
+      # arm64-only hanya menghasilkan app-arm64-v8a-release.apk → tool
+      # tak menemukan APK ABI lain. OAgents memang arm64-only (proot) —
+      # bangun hanya arm64.
       - name: Build APK rilis (arm64-v8a)
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -f .ci-no-keystore ]; then
-            flutter build apk --release --split-per-abi
-          else
-            flutter build apk --release --split-per-abi
-          fi
+        run: flutter build apk --release --split-per-abi --target-platform android-arm64
 
       - name: Build AAB
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -f .ci-no-keystore ]; then
-            flutter build appbundle
-          else
-            flutter build appbundle
-          fi
+        run: flutter build appbundle --target-platform android-arm64
 
       # ---- Verifikasi tanda tangan APK ------------------------------------
       - name: Verifikasi APK (apksigner bila ada; fallback jarsigner)

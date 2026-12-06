@@ -202,7 +202,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-selftest-apk
-          path: build/app/outputs/flutter-apk/app-debug.apk
+          # BUILD SELF-TEST = --release → output app-release.apk (AOT 17.8MB).
+          # Bug historis 5e6fe3a/1ca5059: path masih app-debug.apk (JIT 90MB)
+          # sehingga e2e selalu meng-install APK debug → am start timeout.
+          path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
 
   # ---------------------------------------------------------------- e2e
@@ -253,7 +256,7 @@ jobs:
           # 04:29. Install sukses sendiri sudah bukti package service hidup
           # (install = operasi package manager penuh). Langsung am start.
           script: |
-            n=0; until adb install -r app-debug.apk; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "install gagal 10x — system_server tidak pulih."; exit 1; fi; echo "install percobaan $n gagal — tunggu 30 dtk."; sleep 30; done; echo "APK terpasang"
+            n=0; until adb install -r app-release.apk; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "install gagal 10x — system_server tidak pulih."; exit 1; fi; echo "install percobaan $n gagal — tunggu 30 dtk."; sleep 30; done; echo "APK terpasang"
             adb shell am start -W -n com.glimmora.oagents/.MainActivity | grep -E "Status|TotalTime" || true
             adb shell sleep 30
             n=0; until adb logcat -d 2>/dev/null | grep -q "E2E: selesai"; do n=$((n+1)); if [ "$n" -ge 12 ]; then echo "logcat tak kunjung berisi E2E — berhenti."; exit 1; fi; echo "self-test belum selesai percobaan $n — tunggu 30 dtk."; sleep 30; adb shell am start -W -n com.glimmora.oagents/.MainActivity >/dev/null 2>&1 || true; done

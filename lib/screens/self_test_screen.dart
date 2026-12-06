@@ -39,7 +39,12 @@ class _SelfTestScreenState extends State<SelfTestScreen> {
   }
 
   void _log(String line) {
-    // Prefix 'E2E:' agar mudah digrep pada uiautomator dump.
+    // Prefix 'E2E:' agar mudah digrep.
+    // DUA kanal keluaran: (a) teks di layar — dibaca via uiautomator dump
+    // (butuh UI idle, sering tak tercapai di emulator TCG yang lambat —
+    // bukti run 14eced0/5e6fe3a: dump kosong 10x); (b) logcat via
+    // debugPrint — dibaca `adb logcat -d` TANPA syarat UI idle.
+    debugPrint('E2E: $line');
     if (mounted) setState(() => _lines.add('E2E: $line'));
   }
 

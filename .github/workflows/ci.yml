@@ -186,8 +186,8 @@ jobs:
       # untuk android-x64 (target-platform) sehingga bisa dipasang di
       # emulator x86_64 — SelfTestScreen menjalankan alur fake-bridge penuh
       # dan menampilkan hasil E2E: ... di layar, dibaca via uiautomator.
-      - name: Build APK self-test (E2E_SELF_TEST, x64)
-        run: flutter build apk --debug --target-platform android-x64 --target=lib/main.dart --dart-define=E2E_SELF_TEST=true --dart-define=BUILD_NUMBER=${{ github.run_number }}
+      - name: Build APK self-test (E2E_SELF_TEST, arm64 utk emulator macOS arm64)
+        run: flutter build apk --debug --target-platform android-arm64 --target=lib/main.dart --dart-define=E2E_SELF_TEST=true --dart-define=BUILD_NUMBER=${{ github.run_number }}
 
       - name: Upload APK debug
         uses: actions/upload-artifact@v4
@@ -215,11 +215,10 @@ jobs:
   #   Hypervisor.framework (hw accel asli) + Android SDK & Emulator 37.x
   #   preinstalled (macos-15 image) + emulator darwin_aarch64 resmi.
   #   Boot ~1-2 mnt, tanpa TCG sama sekali.
-  # - APK self-test dibangun x64 job build → macOS memasang via Rosetta 2?
-  #   Bukan: dibangun juga varian darwin-arm64 tak ada — Android APK
-  #   arsitektur-nya android-x64 → emulator x86_64 di macOS arm64 runner
-  #   jalan via Rosetta (didukung emulator modern, -accel native hvxz).
-  #   Bila Rosetta gagal → fallback apple silicon image arm64-v8a.
+  # - BUKTI run a782150: "Avd's CPU Architecture 'x86_64' is not
+  #   supported by the QEMU2 emulator on aarch64 host. System image must
+  #   match the host architecture." → image & APK wajib arm64-v8a di
+  #   runner macOS arm64 (emulator darwin_aarch64 resmi ada di repo Google).
   e2e:
     name: e2e (emulator macOS hvaccel)
     needs: build
@@ -227,16 +226,16 @@ jobs:
     timeout-minutes: 40
     continue-on-error: true
     steps:
-      - name: Unduh APK self-test (x64)
+      - name: Unduh APK self-test (arm64)
         uses: actions/download-artifact@v4
         with:
           name: app-selftest-apk
 
-      - name: Jalankan self-test di emulator (API 34 x86_64, hw accel macOS)
+      - name: Jalankan self-test di emulator (API 34 arm64, hw accel macOS)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
-          arch: x86_64
+          arch: arm64-v8a
           target: google_apis
           profile: pixel
           emulator-boot-timeout: 600
@@ -248,7 +247,7 @@ jobs:
             adb exec-out uiautomator dump /dev/tty 2>/dev/null | grep -o 'E2E:[^&]*' | sed 's/&quot;/"/g; s/&amp;/\&/g' > /Users/runner/work/OAgents/OAgents/e2e-lines.txt || true
             cat /Users/runner/work/OAgents/OAgents/e2e-lines.txt || true
             grep -q 'E2E: selesai SEMUA-LOLOS' /Users/runner/work/OAgents/OAgents/e2e-lines.txt || { echo 'HASIL: self-test TIDAK lolos'; adb exec-out screencap -p > /Users/runner/work/OAgents/OAgents/e2e-fail.png || true; exit 1; }
-            echo 'HASIL: self-test lolos — semua langkah E2E hijau di emulator macOS hw-accel'
+            echo 'HASIL: self-test lolos — semua langkah E2E hijau di emulator arm64 macOS hw-accel'
 
       - name: Upload screenshot bila gagal
         if: failure()

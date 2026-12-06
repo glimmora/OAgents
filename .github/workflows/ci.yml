@@ -218,6 +218,11 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     continue-on-error: true
+    env:
+      # Runner ubuntu-24.04-arm TIDAK men-set ANDROID_HOME (beda dari x64)
+      # — tanpa ini android-emulator-runner memanggil "undefined/adb".
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - name: Unduh APK self-test
         uses: actions/download-artifact@v4

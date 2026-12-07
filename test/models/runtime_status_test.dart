@@ -54,6 +54,44 @@ void main() {
     });
   });
 
+  group('RootfsStatus — field bundled (pemasangan otomatis)', () {
+    test('bundled true terparse', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': false,
+        'ok': true,
+        'bundled': true,
+      });
+      expect(s.bundled, isTrue);
+    });
+
+    test('bundled false eksplisit → false', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': false,
+        'ok': true,
+        'bundled': false,
+      });
+      expect(s.bundled, isFalse);
+    });
+
+    test('bundled hilang (Kotlin lama) → default false tanpa lempar', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': false,
+        'ok': true,
+      });
+      expect(s.bundled, isFalse);
+    });
+
+    test('bundled non-bool ("true" string) → false (toleran, bukan lempar)',
+        () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': false,
+        'ok': true,
+        'bundled': 'true',
+      });
+      expect(s.bundled, isFalse);
+    });
+  });
+
   group('ServerStatus — fromJson & uptimeLabel', () {
     test('roundtrip running pid port upMs', () {
       final s = ServerStatus.fromJson(<String, dynamic>{

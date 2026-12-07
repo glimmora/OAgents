@@ -1,8 +1,15 @@
 import 'package:flutter/material.dart';
 
+import 'package:oagents/theme.dart';
+
 /// Kartu status inline reusable — SEMUA umpan balik UI OAgents memakai
 /// kartu ini di dalam daftar pesan atau halaman runtime; tidak ada
 /// popup notifikasi melayang.
+///
+/// Gaya ZAgents: kartu FLAT bordered (elevation 0, border 1px #2A2D3A,
+/// radius 16, padding 10-16) di atas dua level surface; bar progres gaya
+/// unduhan ZAgents (minHeight 5, radius 3, valueColor aksen, latar warna
+/// border).
 class StatusCard extends StatelessWidget {
   const StatusCard({
     super.key,
@@ -23,10 +30,10 @@ class StatusCard extends StatelessWidget {
   final String? detail;
 
   /// Baris info sekunder SEMANTIK (ukuran/kecepatan/uptime) — dicetak
-  /// lebih menonjol dari [detail] (ukuran 13/12, warna penuh) supaya
-  /// angka penting seperti "12,4 MB / 73,2 MB (1,8 MB/s)" selalu jelas
-  /// terbaca, bukan tenggelam di kalimat panjang. Kosong/null → baris
-  /// tidak dirender (pemanggil memutuskan fallback, mis. "—").
+  /// sebagai label kecil muted (11.5/600, angka tabular) di atas [detail]
+  /// (kalimat) supaya angka penting seperti "12,4 MB / 73,2 MB (1,8 MB/s)"
+  /// selalu jelas terbaca, bukan tenggelam di kalimat panjang. Kosong/null
+  /// → baris tidak dirender (pemanggil memutuskan fallback, mis. "—").
   final String? info;
 
   /// Simbol singkat (`ok`, `warn`, `run`, `info`) → ikon Material.
@@ -50,19 +57,19 @@ class StatusCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final color = _toneColor(scheme);
+    final color = _toneColor();
     final showProgress = progress != null || indeterminate;
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
-      color: scheme.surfaceContainerLow,
+      elevation: 0,
+      color: ZPalette.darkSurface,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: color.withOpacity(0.45), width: 1),
+        borderRadius: BorderRadius.circular(ZPalette.cardRadius),
+        side: const BorderSide(color: ZPalette.darkBorder, width: 1),
       ),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(ZPalette.cardRadius),
         child: Padding(
           padding: EdgeInsets.all(compact ? 10 : 14),
           child: Column(
@@ -116,26 +123,27 @@ class StatusCard extends StatelessWidget {
                 ],
               ),
               // Baris info sekunder (angka penting: MB, kecepatan, uptime) —
-              // selalu dengan ikon data agar mudah dibedakan dari kalimat
-              // detail; dirender hanya bila tidak kosong.
+              // label 11.5 muted dengan angka tabular dan ikon data agar
+              // mudah dibedakan dari kalimat detail; dirender hanya bila
+              // tidak kosong.
               if (info != null && info!.isNotEmpty) ...[
                 const SizedBox(height: 6),
                 Row(
                   children: [
-                    Icon(
+                    const Icon(
                       Icons.straighten_outlined,
                       size: 14,
-                      color: color.withOpacity(0.8),
+                      color: ZPalette.darkMuted,
                     ),
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
                         info!,
                         style: TextStyle(
-                          color: color,
+                          color: ZPalette.darkMuted,
                           fontWeight: FontWeight.w600,
                           fontFeatures: const [FontFeature.tabularFigures()],
-                          fontSize: compact ? 12 : 13,
+                          fontSize: compact ? 11.5 : 12.5,
                           height: 1.3,
                         ),
                       ),
@@ -147,26 +155,30 @@ class StatusCard extends StatelessWidget {
                 const SizedBox(height: 6),
                 Text(
                   detail!,
-                  style: TextStyle(
-                    color: scheme.onSurface.withOpacity(0.75),
-                    fontSize: compact ? 12 : 13,
+                  style: const TextStyle(
+                    color: ZPalette.darkMuted,
+                    fontSize: 12.5,
                     height: 1.35,
                   ),
                 ),
               ],
               if (showProgress) ...[
                 const SizedBox(height: 10),
+                // Bar progres gaya unduhan ZAgents: minHeight 5, ujung
+                // membulat radius 3, warna aksen di atas latar border.
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
+                  borderRadius: BorderRadius.circular(3),
                   child: LinearProgressIndicator(
                     // Determinate bila ada angka; indeterminate (null value)
                     // saat mode berjalan tanpa persen — progress tetap tampil.
                     value: indeterminate || progress == null
                         ? null
                         : (progress! / 100),
-                    minHeight: emphasized ? 10 : 6,
-                    backgroundColor: scheme.surfaceContainerHighest,
-                    color: color,
+                    minHeight: 5,
+                    backgroundColor: ZPalette.darkBorder,
+                    valueColor: const AlwaysStoppedAnimation<Color>(
+                      ZPalette.primary,
+                    ),
                   ),
                 ),
               ],
@@ -177,18 +189,18 @@ class StatusCard extends StatelessWidget {
     );
   }
 
-  Color _toneColor(ColorScheme scheme) {
+  Color _toneColor() {
     switch (tone) {
       case StatusTone.info:
-        return scheme.primary;
+        return ZPalette.primary;
       case StatusTone.ok:
-        return const Color(0xFF6FBF8B);
+        return ZPalette.success;
       case StatusTone.warn:
-        return const Color(0xFFE0B25A);
+        return ZPalette.warning;
       case StatusTone.error:
-        return scheme.error;
+        return ZPalette.danger;
       case StatusTone.run:
-        return const Color(0xFFD4875A);
+        return ZPalette.primary;
     }
   }
 

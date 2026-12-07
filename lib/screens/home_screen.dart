@@ -7,6 +7,7 @@ import 'package:oagents/screens/chat_screen.dart';
 import 'package:oagents/screens/runtime_screen.dart';
 import 'package:oagents/screens/sessions_screen.dart';
 import 'package:oagents/services/runtime_bridge.dart';
+import 'package:oagents/theme.dart';
 
 /// Home dengan NavigationBar 3 tab: Chat, Sesi, Runtime.
 /// Tab Runtime membawa badge titik status server (hijau = berjalan,
@@ -108,15 +109,14 @@ class _RuntimeIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     final Color badgeColor;
     switch (serverRunning) {
       case true:
-        badgeColor = const Color(0xFF6FBF8B);
+        badgeColor = ZPalette.success;
       case false:
-        badgeColor = scheme.error;
+        badgeColor = ZPalette.danger;
       case null:
-        badgeColor = scheme.onSurface.withOpacity(0.35);
+        badgeColor = ZPalette.darkMuted;
     }
     return SizedBox(
       width: 26,
@@ -140,7 +140,7 @@ class _RuntimeIcon extends StatelessWidget {
                 shape: BoxShape.circle,
                 color: badgeColor,
                 border: Border.all(
-                  color: Theme.of(context).canvasColor,
+                  color: ZPalette.darkBg,
                   width: 1.5,
                 ),
               ),

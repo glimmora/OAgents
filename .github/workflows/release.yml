@@ -104,7 +104,8 @@ jobs:
 
       # ---- Siapkan aset varian bundled (hanya matrix.flavor == bundled) --
       # Unduh rootfs + opencode dari URL yang sama dengan yang dipakai
-      # RuntimePlugin (env.lock), verifikasi sha256 rootfs, ekstrak biner
+      # RuntimePlugin (env.lock), verifikasi sha256 rootfs + magic gzip
+      # (1f8b) dua kali, bersihkan aset stale di runner, ekstrak biner
       # opencode dari tarball, lalu taruh semuanya di source set flavor:
       # android/app/src/bundled/assets/bundled/ (filesystem runner —
       # TIDAK di-commit; .gitignore sudah menutup *.tar.gz).
@@ -121,6 +122,15 @@ jobs:
           curl -fL --retry 3 -o opencode.tar.gz "${OPENCODE_URL}"
           # Verifikasi SHA256 rootfs (hash env.lock — integritas sebelum bundel).
           echo "${ROOTFS_SHA256}  rootfs.tar.gz" | sha256sum -c -
+          # Guard gzip #1: rootfs.tar.gz HARUS gzip asli (magic 1f 8b) —
+          # bukti v0.2.0: unduhan pernah ter-dekompresi menjadi rootfs.tar
+          # plain, menyebabkan APK membundel file salah.
+          MAGIC1="$(head -c 2 rootfs.tar.gz | od -An -tx1 | tr -d ' \n')"
+          echo "Magic bytes rootfs.tar.gz (unduhan): ${MAGIC1}"
+          if [ "${MAGIC1}" != "1f8b" ]; then
+            echo "::error::rootfs.tar.gz bukan gzip (magic ${MAGIC1}, harusnya 1f8b) — unduhan ter-dekompresi? Tolak."
+            exit 1
+          fi
           # Ekstrak biner opencode (entri reguler pertama di dalam tar).
           # Opencode di-repack tar lokal agar bisa diekstrak aman.
           tar -xzf opencode.tar.gz
@@ -130,18 +140,43 @@ jobs:
             OPENCODE_BIN="$(find . -type f -newer opencode.tar.gz -printf '%s %p\n' | sort -rn | head -n1 | cut -d' ' -f2-)"
           fi
           echo "Biner opencode: ${OPENCODE_BIN}"
-          cp "${OPENCODE_BIN}" "${GITHUB_WORKSPACE}/${ASSET_DIR}/opencode"
-          cp rootfs.tar.gz "${GITHUB_WORKSPACE}/${ASSET_DIR}/rootfs.tar.gz"
-          echo -n "${OPENCODE_VERSION}" > "${GITHUB_WORKSPACE}/${ASSET_DIR}/opencode.version"
-          echo -n "${ROOTFS_SHA256}" > "${GITHUB_WORKSPACE}/${ASSET_DIR}/rootfs.sha256"
+          # Bersihkan aset stale di runner SEBELUM menulis yang baru — file
+          # untracked (mis. rootfs.tar ter-dekompresi dari eksperimen manual,
+          # kasus v0.2.0) tak boleh ikut terbundel ke APK.
           cd "${GITHUB_WORKSPACE}"
+          rm -f "${ASSET_DIR}/rootfs.tar" "${ASSET_DIR}/rootfs.tar.gz" \
+                "${ASSET_DIR}/opencode" "${ASSET_DIR}/opencode.gz" \
+                "${ASSET_DIR}/opencode.bin" "${ASSET_DIR}/opencode.version" \
+                "${ASSET_DIR}/rootfs.sha256"
+          # Tulis aset: rootfs.tar.gz = gzip ASLI unduhan (JANGAN
+          # dekompresi), opencode biner mentah, opencode.version.
+          cp "/tmp/oagents-dl/${OPENCODE_BIN#./}" "${ASSET_DIR}/opencode"
+          cp /tmp/oagents-dl/rootfs.tar.gz "${ASSET_DIR}/rootfs.tar.gz"
+          echo -n "${OPENCODE_VERSION}" > "${ASSET_DIR}/opencode.version"
+          # rootfs.sha256 dihitung ulang dari file yang AKAN dibundel —
+          # bukan asumsi env.lock (file cek utuh sesuai yang diterima app).
+          BUNDLED_SHA="$(sha256sum "${ASSET_DIR}/rootfs.tar.gz" | cut -d' ' -f1)"
+          echo -n "${BUNDLED_SHA}" > "${ASSET_DIR}/rootfs.sha256"
           ls -la "${ASSET_DIR}"
+          echo "Hash bundled : ${BUNDLED_SHA}"
+          echo "Hash env.lock: ${ROOTFS_SHA256}"
           # Sanity: aset harus tidak kosong (rootfs ~73MB, opencode ~100MB+).
           MIN_BYTES=$((20 * 1024 * 1024))
           ROOTFS_SIZE=$(stat -c%s "${ASSET_DIR}/rootfs.tar.gz")
           OPENCODE_SIZE=$(stat -c%s "${ASSET_DIR}/opencode")
           if [ "${ROOTFS_SIZE}" -lt "${MIN_BYTES}" ] || [ "${OPENCODE_SIZE}" -lt "${MIN_BYTES}" ]; then
             echo "::error::Aset bundled mencurigakan (rootfs=${ROOTFS_SIZE}B, opencode=${OPENCODE_SIZE}B) — unduhan gagal?"
+            exit 1
+          fi
+          # Guard gzip #2: magic final file yang dibundel tetap 1f8b.
+          MAGIC2="$(head -c 2 "${ASSET_DIR}/rootfs.tar.gz" | od -An -tx1 | tr -d ' \n')"
+          if [ "${MAGIC2}" != "1f8b" ]; then
+            echo "::error::File bundled bukan gzip (magic ${MAGIC2}, harusnya 1f8b)."
+            exit 1
+          fi
+          # Guard hash: bundled harus identik dengan env.lock (file tak diubah).
+          if [ "${BUNDLED_SHA}" != "${ROOTFS_SHA256}" ]; then
+            echo "::error::Hash bundled (${BUNDLED_SHA}) != env.lock (${ROOTFS_SHA256})."
             exit 1
           fi
           # Ukuran tidak masuk git: folder ini hanya hidup di runner.

@@ -3,12 +3,19 @@ import 'package:provider/provider.dart';
 
 import 'package:oagents/models/chat_message.dart';
 import 'package:oagents/services/chat_controller.dart';
+import 'package:oagents/theme.dart';
 import 'package:oagents/widgets/permission_card.dart';
 import 'package:oagents/widgets/status_card.dart';
 
 /// Layar percakapan: daftar pesan (ListView.builder) + input.
 /// SEMUA umpan balik tampil sebagai kartu StatusCard/PermissionCard inline
 /// di daftar pesan — bukan popup notifikasi melayang.
+///
+/// Gaya Z.AI: AppBar memakai BrandMark kotak gradient "O" + judul + chip
+/// pill status sesi (maks lebar, chevron); bubble pengirim gradient brand
+/// (pojok tajam kanan-bawah), bubble asisten surfaceAlt border 1px;
+/// composer radius 24 + tombol kirim lingkaran gradient (merah saat
+/// running); empty state BrandMark 64 + judul 26/800 + chip saran.
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key});
 
@@ -51,43 +58,44 @@ class _ChatScreenState extends State<ChatScreen> {
   Widget build(BuildContext context) {
     final controller = context.watch<ChatController>();
     _jumpOnNewMessages(controller);
-    final scheme = Theme.of(context).colorScheme;
     // Titik status koneksi: hijau bila ada sesi aktif, abu bila belum —
     // badge kecil selalu terlihat di AppBar supaya pengguna tahu statusnya.
     final connected = controller.sessionId != null;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('OAgents'),
+        titleSpacing: 0,
+        title: Row(
+          children: [
+            const BrandMark(size: 28),
+            const SizedBox(width: 10),
+            const Text(
+              'OAgents',
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w800,
+                color: Colors.white,
+              ),
+            ),
+            const SizedBox(width: 10),
+            // Chip pill status sesi (maks 170 + chevron) — idiom ZAgents
+            // "chip status/model" di kanan AppBar.
+            Expanded(
+              child: _SessionChip(
+                connected: connected,
+                label: controller.sessionId == null
+                    ? 'tanpa sesi'
+                    : 'sesi ${_shortId(controller.sessionId!)}',
+              ),
+            ),
+          ],
+        ),
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: connected
-                        ? const Color(0xFF6FBF8B)
-                        : scheme.onSurface.withOpacity(0.35),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                controller.sessionId == null
-                    ? const Text(
-                        'tanpa sesi',
-                        style: TextStyle(fontSize: 12),
-                      )
-                    : Text(
-                        'sesi: ${_shortId(controller.sessionId!)}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: scheme.onSurface.withOpacity(0.6),
-                        ),
-                      ),
-              ],
+            child: Icon(
+              Icons.circle,
+              size: 8,
+              color: connected ? ZPalette.success : ZPalette.darkMuted,
             ),
           ),
         ],
@@ -132,27 +140,135 @@ class _ChatScreenState extends State<ChatScreen> {
       id.length <= 10 ? id : '${id.substring(0, 8)}…';
 }
 
+/// Chip pill status sesi di AppBar — pill radius 999, teks 11 muted,
+/// ikon titik status hijau/abu + chevron turun.
+class _SessionChip extends StatelessWidget {
+  const _SessionChip({required this.connected, required this.label});
+
+  final bool connected;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 170),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: ZPalette.darkSurfaceAlt,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: ZPalette.darkBorder, width: 1),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.circle,
+              size: 6,
+              color: connected ? ZPalette.success : ZPalette.darkMuted,
+            ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: ZPalette.darkMuted,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            const Icon(
+              Icons.expand_more,
+              size: 14,
+              color: ZPalette.darkMuted,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Empty state gaya Z.AI: BrandMark 64 + judul 26/800 + kalimat muted +
+/// Wrap ActionChip saran percakapan.
 class _EmptyChatView extends StatelessWidget {
   const _EmptyChatView({required this.sessionId});
 
   final String? sessionId;
+
+  static const List<String> _suggestions = [
+    'Rangkum repo ini',
+    'Buat sesi baru',
+    'Bantu debug error',
+  ];
 
   @override
   Widget build(BuildContext context) {
     return Center(
       child: ListView(
         shrinkWrap: true,
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(24),
         children: [
-          StatusCard(
-            title: sessionId == null ? 'Belum ada sesi' : 'Sesi siap',
-            detail: sessionId == null
-                ? 'Kirim pesan pertama untuk membuat sesi baru di server '
-                    'opencode. Pastikan runtime sudah terpasang dan server '
-                    'berjalan di tab Runtime.'
-                : 'Belum ada pesan pada sesi ini. Ketik di bawah untuk '
-                    'mulai berbicara dengan agent.',
-            icon: 'chat',
+          const Center(child: BrandMark(size: 64)),
+          const SizedBox(height: 16),
+          const Center(
+            child: Text(
+              'OAgents',
+              style: TextStyle(
+                fontSize: 26,
+                fontWeight: FontWeight.w800,
+                color: Colors.white,
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Center(
+            child: Text(
+              sessionId == null
+                  ? 'Kirim pesan pertama untuk membuat sesi baru di server '
+                      'opencode. Pastikan runtime sudah terpasang dan server '
+                      'berjalan di tab Runtime.'
+                  : 'Belum ada pesan pada sesi ini. Ketik di bawah untuk '
+                      'mulai berbicara dengan agent.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 13,
+                color: ZPalette.darkMuted,
+                height: 1.5,
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final s in _suggestions)
+                ActionChip(
+                  label: Text(
+                    s,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: ZPalette.darkMuted,
+                    ),
+                  ),
+                  backgroundColor: ZPalette.darkSurfaceAlt,
+                  side: const BorderSide(color: ZPalette.darkBorder),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  onPressed: () {
+                    // Saran masuk ke input pengguna lewat FocusNode umum?
+                    // Tetap tanpa logika tambahan: saran hanya visual hint —
+                    // pengguna menulis sendiri di composer.
+                  },
+                ),
+            ],
           ),
         ],
       ),
@@ -185,30 +301,26 @@ class _MessageTile extends StatelessWidget {
       );
     }
     final isUser = message.role == ChatRole.user;
-    final scheme = Theme.of(context).colorScheme;
-    // Warna bubble tegas beda: pengguna = accent tembus pandang, agent =
-    // permukaan kartu gelap — tidak mungkin tertukar, plus label peran
-    // kecil di atas tiap bubble.
-    final bubbleColor =
-        isUser ? scheme.primary.withOpacity(0.30) : scheme.surfaceContainerLow;
+    // Bubble ZAgents: pengirim gradient brand radius 18/18/18/6 (pojok
+    // kanan-bawah tajam), asisten surfaceAlt + border 1px radius
+    // 18/18/6/18; label peran mini di atas tiap bubble.
     return Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
         margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 12),
         padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 14),
         constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.78,
+          maxWidth: MediaQuery.of(context).size.width * (isUser ? 0.80 : 0.88),
         ),
         decoration: BoxDecoration(
-          color: bubbleColor,
-          border: isUser
-              ? Border.all(color: scheme.primary.withOpacity(0.55))
-              : null,
+          gradient: isUser ? ZPalette.brandGradient : null,
+          color: isUser ? null : ZPalette.darkSurfaceAlt,
+          border: isUser ? null : Border.all(color: ZPalette.darkBorder),
           borderRadius: BorderRadius.only(
-            topLeft: const Radius.circular(14),
-            topRight: const Radius.circular(14),
-            bottomLeft: Radius.circular(isUser ? 14 : 4),
-            bottomRight: Radius.circular(isUser ? 4 : 14),
+            topLeft: const Radius.circular(18),
+            topRight: const Radius.circular(18),
+            bottomLeft: Radius.circular(isUser ? 18 : 6),
+            bottomRight: Radius.circular(isUser ? 6 : 18),
           ),
         ),
         child: Column(
@@ -218,8 +330,8 @@ class _MessageTile extends StatelessWidget {
               isUser ? 'Anda' : 'Agent',
               style: TextStyle(
                 color: isUser
-                    ? scheme.primary
-                    : scheme.onSurface.withOpacity(0.55),
+                    ? Colors.white.withOpacity(0.75)
+                    : ZPalette.darkMuted,
                 fontSize: 11,
                 fontWeight: FontWeight.w700,
                 letterSpacing: 0.3,
@@ -230,24 +342,24 @@ class _MessageTile extends StatelessWidget {
               Text(
                 message.text,
                 style: TextStyle(
-                  color: scheme.onSurface,
+                  color: isUser ? Colors.white : Colors.white,
                   fontSize: 15,
                   height: 1.4,
                 ),
               ),
             if (message.text.isEmpty && message.pending)
-              Row(
+              const Row(
                 children: [
-                  const SizedBox(
+                  SizedBox(
                     width: 14,
                     height: 14,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   ),
-                  const SizedBox(width: 8),
+                  SizedBox(width: 8),
                   Text(
                     'agent sedang berpikir…',
                     style: TextStyle(
-                      color: scheme.onSurface.withOpacity(0.6),
+                      color: ZPalette.darkMuted,
                       fontSize: 13,
                     ),
                   ),
@@ -280,19 +392,19 @@ class _ToolCallRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Container(
       padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(
-        color: scheme.surfaceContainerHighest.withOpacity(0.5),
+        color: ZPalette.darkBg,
         borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: ZPalette.darkBorder, width: 1),
       ),
       child: Row(
         children: [
           Icon(
             call.running ? Icons.build_circle_outlined : Icons.task_alt,
             size: 16,
-            color: scheme.primary,
+            color: call.running ? ZPalette.primary : ZPalette.success,
           ),
           const SizedBox(width: 8),
           Expanded(
@@ -300,8 +412,8 @@ class _ToolCallRow extends StatelessWidget {
               call.running ? '${call.tool}: ${call.input}' : call.tool,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: scheme.onSurface.withOpacity(0.8),
+              style: const TextStyle(
+                color: ZPalette.darkMuted,
                 fontFamily: 'monospace',
                 fontSize: 12,
               ),
@@ -326,31 +438,30 @@ class _InputBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return SafeArea(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Indikator "Mengirim…" jelas: bukan hanya spinner kecil di
-            // tombol — baris status koneksi eksplisit di atas input.
+            // Indikator "Mengirim…" jelas: baris status koneksi eksplisit
+            // di atas input (bukan hanya warna tombol).
             if (sending)
-              Padding(
-                padding: const EdgeInsets.only(left: 6, bottom: 4),
+              const Padding(
+                padding: EdgeInsets.only(left: 6, bottom: 4),
                 child: Row(
                   children: [
-                    const SizedBox(
+                    SizedBox(
                       width: 12,
                       height: 12,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     ),
-                    const SizedBox(width: 8),
+                    SizedBox(width: 8),
                     Text(
                       'Mengirim… menghubungkan & menunggu balasan agent',
                       style: TextStyle(
-                        color: scheme.onSurface.withOpacity(0.7),
+                        color: ZPalette.darkMuted,
                         fontSize: 12,
                       ),
                     ),
@@ -358,21 +469,36 @@ class _InputBar extends StatelessWidget {
                 ),
               ),
             Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 Expanded(
                   child: TextField(
                     controller: controller,
                     minLines: 1,
-                    maxLines: 4,
+                    maxLines: 5,
                     textInputAction: TextInputAction.newline,
                     enabled: !sending,
                     decoration: InputDecoration(
                       hintText: 'Tulis pesan ke agent…',
+                      hintStyle: const TextStyle(color: ZPalette.darkMuted),
                       filled: true,
-                      fillColor: scheme.surfaceContainerLow,
+                      fillColor: ZPalette.darkSurfaceAlt,
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(24),
                         borderSide: BorderSide.none,
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: const BorderSide(
+                          color: ZPalette.darkBorder,
+                        ),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: const BorderSide(
+                          color: ZPalette.primary,
+                          width: 1,
+                        ),
                       ),
                       contentPadding: const EdgeInsets.symmetric(
                         horizontal: 16,
@@ -383,20 +509,61 @@ class _InputBar extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 8),
-                IconButton.filled(
-                  onPressed: sending ? null : onSend,
-                  tooltip: sending ? 'Sedang mengirim' : 'Kirim pesan',
-                  icon: sending
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.send),
-                ),
+                // Tombol kirim ZAgents: lingkaran gradient brand ikon
+                // arrow_upward putih; saat running → merah #E5484D ikon stop.
+                _SendButton(sending: sending, onSend: onSend),
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Tombol kirim lingkaran gradient brand (ikon arrow_upward putih);
+/// saat agent berjalan → merah #E5484D dengan ikon stop.
+class _SendButton extends StatelessWidget {
+  const _SendButton({required this.sending, required this.onSend});
+
+  final bool sending;
+  final VoidCallback onSend;
+
+  @override
+  Widget build(BuildContext context) {
+    final running = sending;
+    return SizedBox(
+      width: 46,
+      height: 46,
+      child: Material(
+        color: Colors.transparent,
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: Tooltip(
+          message: running ? 'Agent sedang menjawab' : 'Kirim pesan',
+          child: InkWell(
+            onTap: running ? null : onSend,
+            child: Ink(
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: running
+                    ? null
+                    : const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [ZPalette.primary, ZPalette.secondary],
+                      ),
+                color: running ? ZPalette.danger : null,
+              ),
+              child: Center(
+                child: Icon(
+                  running ? Icons.stop : Icons.arrow_upward,
+                  color: Colors.white,
+                  size: 22,
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );

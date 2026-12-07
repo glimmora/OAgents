@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 
 import 'package:oagents/models/runtime_status.dart';
 import 'package:oagents/services/runtime_bridge.dart';
+import 'package:oagents/theme.dart';
 import 'package:oagents/widgets/status_card.dart';
 
 /// Layar runtime: kartu status server + progress instalasi, tombol
@@ -36,6 +37,11 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
   String? _error;
   Timer? _poll;
 
+  /// Gerbang anti-loop: pemasangan otomatis bundel cukup dicoba SEKALI per
+  /// hidup layar (disetel sebelum invoke) supaya loop refresh/poll tidak
+  /// memicu ulang pemasangan yang gagal.
+  bool _autoInstallTried = false;
+
   RuntimeBridge get _bridge => context.read<RuntimeBridge>();
 
   @override
@@ -63,6 +69,36 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
   Future<void> _refreshAll() async {
     await Future.wait([_refreshRootfs(), _refreshServer()]);
     _startPoll();
+    await _maybeAutoInstall();
+  }
+
+  /// Pemasangan otomatis saat app dibuka: bila rootfs dibundel di dalam
+  /// APK namun belum terpasang, pasang tanpa menunggu tombol ditekan.
+  ///
+  /// Anti-loop: `_autoInstallTried` hanya sekali per hidup layar dan
+  /// `_busy` dihormati; bila rootfs sudah terpasang tidak ada yang
+  /// dilakukan. Penanda disetel SEBELUM invoke supaya kegagalan pun tidak
+  /// mengulang pemasangan lewat poll 5 detik. Kartu progress/persen/MB
+  /// ditangani kartu instalasi existing (_install) — tidak ada UI baru.
+  Future<void> _maybeAutoInstall() async {
+    if (_autoInstallTried || _busy) return;
+    final rootfs = _rootfs;
+    if (rootfs == null || rootfs.installed) return;
+    try {
+      var bundled = rootfs.bundled;
+      if (!bundled) {
+        // Kotlin lama tidak mengirim field `bundled` di rootfsStatus —
+        // tanyakan langsung lewat metode terpisah (toleran: false bila
+        // metode belum ada).
+        bundled = await _bridge.isBundled();
+      }
+      if (!bundled) return;
+      _autoInstallTried = true;
+      _logAdd('Bundel terdeteksi — memasang otomatis.');
+      await _install();
+    } catch (e) {
+      debugPrint('Pemasangan otomatis bundel gagal: $e');
+    }
   }
 
   Future<void> _refreshRootfs() async {
@@ -277,7 +313,16 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     final numbers = ev == null ? null : _progressNumbers(ev);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Runtime')),
+      appBar: AppBar(
+        title: const Text(
+          'Runtime',
+          style: TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w800,
+            color: Colors.white,
+          ),
+        ),
+      ),
       body: ListView(
         padding: const EdgeInsets.only(top: 8, bottom: 16),
         children: [
@@ -290,7 +335,9 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
                 ? null
                 : rootfs.installed
                     ? 'Terpasang — opencode ${rootfs.version.isEmpty ? '—' : rootfs.version} · ${_rootfsSizeLabel(rootfs)}'
-                    : null,
+                    : rootfs.bundled
+                        ? 'Bundel siap — memasang otomatis saat app dibuka.'
+                        : null,
             detail: rootfs == null
                 ? 'Memeriksa status pemasangan…'
                 : rootfs.installed
@@ -359,7 +406,8 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
               tone: StatusTone.error,
             ),
 
-          // Baris tombol aksi.
+          // Baris tombol aksi — gaya ZAgents: primer brand, tonal aksen
+          // alpha, stop (danger) merah #E5484D outline.
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
             child: Wrap(
@@ -375,12 +423,20 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
                   onPressed: _busy || !(rootfs?.installed ?? false)
                       ? null
                       : _startServer,
+                  style: FilledButton.styleFrom(
+                    foregroundColor: ZPalette.primary,
+                    backgroundColor: ZPalette.primary.withOpacity(0.15),
+                  ),
                   icon: const Icon(Icons.play_arrow, size: 18),
                   label: const Text('Mulai Server'),
                 ),
                 OutlinedButton.icon(
                   onPressed:
                       _busy || !(server?.running ?? false) ? null : _stopServer,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: ZPalette.danger,
+                    side: const BorderSide(color: ZPalette.danger),
+                  ),
                   icon: const Icon(Icons.stop, size: 18),
                   label: const Text('Hentikan'),
                 ),
@@ -403,25 +459,32 @@ class _LogCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
-      color: scheme.surfaceContainerLowest,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      elevation: 0,
+      color: ZPalette.darkSurface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(ZPalette.cardRadius),
+        side: const BorderSide(color: ZPalette.darkBorder, width: 1),
+      ),
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
+            const Row(
               children: [
-                Icon(Icons.terminal_outlined, size: 18, color: scheme.primary),
-                const SizedBox(width: 8),
+                Icon(
+                  Icons.terminal_outlined,
+                  size: 18,
+                  color: ZPalette.primary,
+                ),
+                SizedBox(width: 8),
                 Text(
                   'Log bootstrap',
                   style: TextStyle(
                     fontWeight: FontWeight.w600,
-                    color: scheme.onSurface,
+                    color: Colors.white,
                     fontSize: 14,
                   ),
                 ),
@@ -433,16 +496,17 @@ class _LogCard extends StatelessWidget {
               height: 180,
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest.withOpacity(0.4),
-                borderRadius: BorderRadius.circular(8),
+                color: ZPalette.darkBg,
+                borderRadius: BorderRadius.circular(ZPalette.smallRadius),
+                border: Border.all(color: ZPalette.darkBorder, width: 1),
               ),
               child: log.isEmpty
-                  ? Center(
+                  ? const Center(
                       child: Text(
                         'Belum ada aktivitas runtime.',
                         style: TextStyle(
                           fontSize: 12,
-                          color: scheme.onSurface.withOpacity(0.5),
+                          color: ZPalette.darkMuted,
                         ),
                       ),
                     )
@@ -450,10 +514,10 @@ class _LogCard extends StatelessWidget {
                       itemCount: log.length,
                       itemBuilder: (context, i) => Text(
                         log[i],
-                        style: TextStyle(
+                        style: const TextStyle(
                           fontFamily: 'monospace',
                           fontSize: 11,
-                          color: scheme.onSurface.withOpacity(0.8),
+                          color: ZPalette.darkMuted,
                           height: 1.5,
                         ),
                       ),

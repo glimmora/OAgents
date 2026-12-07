@@ -120,7 +120,8 @@ void main() {
       (tester) async {
     await tester.pumpWidget(_app(controller));
     await tester.enterText(find.byType(TextField), 'halo agent');
-    await tester.tap(find.byIcon(Icons.send));
+    // Tombol kirim gaya ZAgents: ikon arrow_upward di lingkaran gradient.
+    await tester.tap(find.byIcon(Icons.arrow_upward));
     await tester.pump();
     expect(controller.sendCalls, 1);
     expect(find.text('halo agent'), findsOneWidget);

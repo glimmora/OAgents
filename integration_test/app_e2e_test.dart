@@ -42,7 +42,8 @@ void main() {
 
     // --- Tab Chat: kirim prompt pertama, sesi dibuat oleh fake ---
     await tester.enterText(find.byType(TextField), 'Halo');
-    await tester.tap(find.byIcon(Icons.send));
+    // Tombol kirim gaya ZAgents: ikon arrow_upward di lingkaran gradient.
+    await tester.tap(find.byIcon(Icons.arrow_upward));
     await tester.pumpAndSettle(const Duration(seconds: 2));
 
     // Teks streaming "Halo" muncul sebagai balasan agent.

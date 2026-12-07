@@ -92,6 +92,7 @@ class RootfsStatus {
     required this.sizeMB,
     required this.ok,
     this.sizeBytes,
+    this.bundled = false,
   });
 
   factory RootfsStatus.fromJson(Map<String, dynamic> json) {
@@ -101,6 +102,7 @@ class RootfsStatus {
       sizeMB: _asDouble(json['sizeMB']),
       ok: json['ok'] == true,
       sizeBytes: _asIntOrNull(json['sizeBytes']),
+      bundled: json['bundled'] == true,
     );
   }
 
@@ -113,6 +115,11 @@ class RootfsStatus {
   /// lama belum mengirimnya (toleran absen). [sizeMB] lama tetap dipakai
   /// untuk kompatibilitas.
   final int? sizeBytes;
+
+  /// Rootfs dibundel di dalam APK (assets) — sinyal untuk UI memasang
+  /// otomatis saat app dibuka tanpa mengunduh. Default false; nilai bukan
+  /// bool (mis. string "true") ditolak demi aman.
+  final bool bundled;
 
   static String _asString(Object? v) => v == null ? '' : v.toString();
   static double _asDouble(Object? v) =>

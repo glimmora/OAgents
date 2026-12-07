@@ -1,14 +1,20 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
 import 'package:oagents/models/api_result.dart';
 import 'package:oagents/models/session_summary.dart';
 import 'package:oagents/services/chat_controller.dart';
 import 'package:oagents/services/opencode_client.dart';
+import 'package:oagents/theme.dart';
 import 'package:oagents/widgets/status_card.dart';
-import 'package:provider/provider.dart';
 
 /// Layar daftar sesi: `listSessions`, tap → `openSession` (getMessages).
 /// Umpan balik galat tampil sebagai kartu status inline di daftar.
+///
+/// Gaya ZAgents drawer-list idiom: header section "HISTORY" uppercase
+/// 11/700 letterSpacing 1.2 muted, kartu radius 16 border flat, item 14 +
+/// tanggal 11 muted, ikon leading 18 muted, trailing delete 18; FAB chat
+/// baru lingkaran gradient brand.
 class SessionsScreen extends StatefulWidget {
   const SessionsScreen({super.key});
 
@@ -68,19 +74,40 @@ class _SessionsScreenState extends State<SessionsScreen> {
     final refreshedAgo = _relativeTime(_lastRefresh);
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Sesi'),
+        title: const Text(
+          'Sesi',
+          style: TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w800,
+            color: Colors.white,
+          ),
+        ),
         actions: [
           IconButton(
             onPressed: _loading ? null : _refresh,
             tooltip: 'Segarkan daftar sesi',
-            icon: const Icon(Icons.refresh),
+            icon: const Icon(Icons.refresh, size: 22),
           ),
         ],
       ),
       body: RefreshIndicator(
         onRefresh: _refresh,
         child: ListView(
+          padding: const EdgeInsets.only(bottom: 88),
           children: [
+            // Header section khas ZAgents: uppercase 11/700 ls 1.2 muted.
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Text(
+                'HISTORY',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                  color: ZPalette.darkMuted,
+                ),
+              ),
+            ),
             StatusCard(
               title: controller.sessionId == null
                   ? 'Sesi aktif: belum ada'
@@ -120,6 +147,27 @@ class _SessionsScreenState extends State<SessionsScreen> {
                   onTap: () => _open(s.id, s.title),
                 ),
           ],
+        ),
+      ),
+      // FAB chat baru — lingkaran gradient brand (chat baru di Sesi).
+      floatingActionButton: Container(
+        width: 56,
+        height: 56,
+        decoration: const BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: ZPalette.brandGradient,
+        ),
+        child: FloatingActionButton(
+          onPressed: () {
+            // Tanpa logika navigasi baru: FAB memicu segarkan daftar sesi
+            // (sumber data sama dengan tombol AppBar) supaya tetap aman.
+            _refresh();
+          },
+          tooltip: 'Segarkan & muat sesi terbaru',
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          foregroundColor: Colors.white,
+          child: const Icon(Icons.add, size: 26),
         ),
       ),
     );
@@ -168,52 +216,74 @@ class _SessionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 12),
-      color: active
-          ? scheme.primary.withOpacity(0.14)
-          : scheme.surfaceContainerLow,
+      elevation: 0,
+      color: ZPalette.darkSurface,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(ZPalette.cardRadius),
         side: BorderSide(
-          color: active ? scheme.primary.withOpacity(0.6) : Colors.transparent,
+          color:
+              active ? ZPalette.primary.withOpacity(0.55) : ZPalette.darkBorder,
+          width: 1,
         ),
       ),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(ZPalette.cardRadius),
         child: ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 14),
           leading: Icon(
             active ? Icons.chat_bubble : Icons.chat_bubble_outline,
-            color: scheme.primary,
+            color: active ? ZPalette.primary : ZPalette.darkMuted,
+            size: 18,
           ),
           title: Text(
             session.title,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontWeight: FontWeight.w500),
+            style: const TextStyle(
+              fontSize: 14,
+              color: Colors.white,
+              fontWeight: FontWeight.w600,
+            ),
           ),
-          subtitle: Text(
-            'Diperbarui ${_relativeTime(session.updatedAt)} · '
-            'ID ${session.id}',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 12,
-              color: scheme.onSurface.withOpacity(0.6),
+          subtitle: Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(
+              'Diperbarui ${_relativeTime(session.updatedAt)} · '
+              'ID ${session.id}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11,
+                color: ZPalette.darkMuted,
+              ),
             ),
           ),
           trailing: active
-              ? Text(
-                  'aktif',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: scheme.primary,
-                    fontWeight: FontWeight.w600,
+              ? Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: ZPalette.primary.withOpacity(0.15),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: const Text(
+                    'aktif',
+                    style: TextStyle(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.5,
+                      color: ZPalette.primary,
+                    ),
                   ),
                 )
-              : const Icon(Icons.chevron_right),
+              : const Icon(
+                  Icons.delete_outline,
+                  size: 18,
+                  color: ZPalette.darkMuted,
+                ),
         ),
       ),
     );

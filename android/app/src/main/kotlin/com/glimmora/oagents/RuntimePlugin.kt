@@ -22,8 +22,9 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Bridge native OAgents.
  *
- * MethodChannel : oagents/runtime  (rootfsStatus, installRootfs, startServer,
- *                                   stopServer, serverStatus, execInRootfs, httpProxy)
+ * MethodChannel : oagents/runtime  (rootfsStatus, isBundled, installRootfs,
+ *                                   startServer, stopServer, serverStatus,
+ *                                   execInRootfs, httpProxy)
  * EventChannel  : oagents/progress ({stage, pct, detail} + kolom opsional
  *                                   downloaded/total/bps saat unduhan —
  *                                   Dart lama tetap baca stage/pct/detail)
@@ -127,6 +128,10 @@ class RuntimePlugin(private val context: Context) {
             // resolve dan layar macet di status "Memeriksa…" (audit sesi
             // 2026-12-06 Temuan 3).
             "rootfsStatus" -> executor.execute(safe(call, result) { result.success(jsonToNative(rootfsStatus())) })
+            // isBundled: {ok, bundled} — true bila KEDUA asset rootfs+opencode
+            // tersedia di APK (flavour bundled; false di lite). Dart memakai ini
+            // memilih jalur pemasangan offline tanpa mencoba unduhan.
+            "isBundled" -> executor.execute(safe(call, result) { result.success(jsonToNative(isBundled())) })
             "installRootfs" -> executor.execute(safe(call, result) { installRootfs(call.arguments, result) })
             "startServer" -> executor.execute(safe(call, result) { startServer(call.arguments, result) })
             "stopServer" -> executor.execute(safe(call, result) { stopServer(result) })
@@ -354,6 +359,8 @@ class RuntimePlugin(private val context: Context) {
     // membaca sizeMB); sizeBytes baru = bytes mentah Long supaya UI bisa
     // memformat "73.234.567 B / 69,8 MB" presisi tanpa pembulatan MB.
     // opencodeSizeBytes = ukuran biner opencode bila ada (0 bila tidak).
+    // bundled = KEDUA asset rootfs+opencode tersedia di APK (flavour
+    // bundled; false di lite) — UI bisa menampilkan "offline-ready".
     private fun rootfsStatus(): JSONObject = try {
         val rootfs = File(context.filesDir, ROOTFS_DIR_NAME)
         val opencode = File(rootfs, OPENCODE_RELATIVE_PATH)
@@ -363,6 +370,7 @@ class RuntimePlugin(private val context: Context) {
         val sizeBytes = if (rootfs.isDirectory) dirSize(rootfs) else 0L
         JSONObject()
             .put("installed", installed)
+            .put("bundled", isBundledAvailable())
             .put("version", version)
             .put("sizeMB", if (sizeBytes > 0) sizeBytes / (1024.0 * 1024.0) else 0.0)
             .put("sizeBytes", sizeBytes)
@@ -405,10 +413,19 @@ class RuntimePlugin(private val context: Context) {
             // (CI); flavour "lite" folder itu kosong → kode ini no-op.
             // FIX M2: salinan rootfs dipetakan 0-50, opencode 50-100 —
             // dulu dua salinan sama-sama 0-100 → bar mundur 100→0.
-            val assetRootfs = bundledAsset("rootfs.tar.gz")
-            val assetOpencode = bundledAsset("opencode")
+            // FIX kasus v0.2.0 "aset bundled tidak lengkap": nama asset
+            // dicoba beberapa kandidat (tar.gz → tar; opencode → .gz/.bin)
+            // lewat bundledAssetAny — CI bisa mengemas rootfs sebagai tar
+            // plain; hash fallback rootfs.sha256 ditangani di
+            // installFromDownloads.
+            val assetRootfs = bundledAssetAny("rootfs.tar.gz", "rootfs.tar")
+            val assetOpencode = bundledAssetAny("opencode", "opencode.gz", "opencode.bin")
             if (assetRootfs != null && assetOpencode != null) {
-                val rootfsTar = File(rootfs.parentFile, "rootfs-download.tar.gz")
+                // Nama file sementara mengikuti format aset ketemu: rootfs
+                // tar plain → "rootfs-download.tar" supaya ekstraksi (dan
+                // detail string) memakai nama yang benar, bukan selalu .gz.
+                val rootfsSuffix = if (assetRootfs.third.endsWith(".gz")) ".tar.gz" else ".tar"
+                val rootfsTar = File(rootfs.parentFile, "rootfs-download$rootfsSuffix")
                 val opencodeTar = File(rootfs.parentFile, "opencode-download.tgz")
                 emitProgress("downloading", 0, "memasang dari aset bundled (offline)")
                 copyAssetWithProgress(assetRootfs.first, assetRootfs.second, rootfsTar, 0, 50, "rootfs")
@@ -458,7 +475,7 @@ class RuntimePlugin(private val context: Context) {
     /**
      * Tahap 2-4 yang dipakai BERSAMA jalur unduhan (lite) dan jalur
      * bundled (asset di-salin lokal dulu): verifikasi SHA256 → ekstraksi
-     * tar.gz (counter byte nyata) → pasang biner opencode → bersih-bersih.
+     * tar/tar.gz (counter byte nyata) → pasang biner opencode → bersih-bersih.
      */
     private fun installFromDownloads(
         rootfsTar: File,
@@ -473,21 +490,39 @@ class RuntimePlugin(private val context: Context) {
         if (rootfsTar.length() == 0L || opencodeTar.length() == 0L) {
             throw IOException("unduhan kosong (rootfs=${rootfsTar.length()}, opencode=${opencodeTar.length()})")
         }
+        var shaSource = if (expectedSha.isNotEmpty()) "env.lock" else ""
         if (expectedSha.isNotEmpty()) {
             val actual = sha256Hex(rootfsTar)
             if (!actual.equals(expectedSha, ignoreCase = true)) {
-                rootfsTar.delete(); opencodeTar.delete()
-                throw IOException("SHA256 rootfs tak cocok: $actual != $expectedSha")
+                // FIX kasus v0.2.0 (asset bundled tar plain): hash env.lock
+                // (dihitung CI atas tar.gz) PASTI tak cocok untuk tar plain.
+                // Fallback: bandingkan dengan hash di asset bundled
+                // rootfs.sha256 (ditaruh CI di bundled/rootfs.sha256, hex
+                // string). Jalur unduhan normal tetap lolos lewat jalur 1
+                // di atas (hash env.lock tar.gz cocok) — fallback ini hanya
+                // untuk varian bundled berformat berbeda.
+                val bundledSha = bundledAssetText("rootfs.sha256")
+                if (bundledSha == null || !actual.equals(bundledSha, ignoreCase = true)) {
+                    rootfsTar.delete(); opencodeTar.delete()
+                    throw IOException(
+                        "SHA256 rootfs tak cocok: $actual != $expectedSha (env.lock)" +
+                            (if (bundledSha != null) " != $bundledSha (bundled rootfs.sha256)" else ""))
+                }
+                shaSource = "bundled rootfs.sha256"
             }
         }
-        emitProgress("verifying", 100, "unduhan valid (${formatBytes(rootfsTar.length())} rootfs)${if (expectedSha.isNotEmpty()) " (SHA256 cocok)" else ""}")
+        emitProgress("verifying", 100, "unduhan valid (${formatBytes(rootfsTar.length())} rootfs)${if (shaSource.isNotEmpty()) " (SHA256 cocok: $shaSource)" else ""}")
 
-        // 3) Ekstrak rootfs tar.gz ke filesDir/rootfs. Counter byte
+        // 3) Ekstrak rootfs tar/tar.gz ke filesDir/rootfs. Counter byte
         //    ter-ekstrak diambil NYATA dari stream tar (jumlah byte isi
         //    entri yang sudah ditulis ke disk) — detail seperti
         //    "ekstraksi rootfs: 45,2 MB terekstrak" (syarat user).
-        emitProgress("extracting", 0, "mengekstrak rootfs tar.gz (${formatBytes(rootfsTar.length())})")
-        extractTarGz(rootfsTar, rootfs) { pct, extractedBytes ->
+        //    Format dipilih lewat magic bytes (1f 8b = gzip) — tar plain
+        //    (asset CI) dialirkan langsung tanpa GZIPInputStream.
+        val rootfsIsGz = isGzipFile(rootfsTar)
+        val formatLabel = if (rootfsIsGz) "tar.gz" else "tar plain"
+        emitProgress("extracting", 0, "mengekstrak rootfs $formatLabel (${formatBytes(rootfsTar.length())})")
+        extractTarAuto(rootfsTar, rootfs) { pct, extractedBytes ->
             emitProgress(
                 "extracting", pct,
                 "ekstraksi rootfs: ${formatBytes(extractedBytes)} terekstrak",
@@ -552,6 +587,59 @@ class RuntimePlugin(private val context: Context) {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    /**
+     * Coba beberapa NAMA asset berurutan — FIX kasus v0.2.0 "aset bundled
+     * tidak lengkap (rootfs=false, opencode=true)": CI bisa mengemas
+     * rootfs sebagai tar plain (rootfs.tar) bukan tar.gz, dan opencode
+     * sebagai biner mentah/opencode.gz. Kandidat pertama yang ketemu
+     * dipakai; Triple berisi (stream, panjang, nama-yang-ketemu) supaya
+     * pemanggil tahu format apa yang sedang dibaca (pilihan nama file
+     * sementara + deteksi format ekstraksi).
+     */
+    private fun bundledAssetAny(vararg candidates: String): Triple<java.io.InputStream, Long, String>? {
+        for (name in candidates) {
+            val hit = bundledAsset(name)
+            if (hit != null) {
+                Log.i(TAG, "aset bundled ditemukan: bundled/$name (${hit.second} B)")
+                return Triple(hit.first, hit.second, name)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Baca asset teks kecil (mis. rootfs.sha256, opencode.version) jadi
+     * string trim; null bila asset tidak ada. Asset teks biasanya
+     * terkompresi aapt2 → lewat assets.open() stream (openFd gagal).
+     */
+    private fun bundledAssetText(name: String): String? = try {
+        context.assets.open("bundled/$name").use { input ->
+            input.readBytes().toString(Charsets.UTF_8).trim()
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * Balasan method channel "isBundled": {ok, bundled} — bundled=true
+     * bila KEDUA asset rootfs (salah satu nama kandidat) DAN opencode
+     * tersedia di APK. Menutup stream uji supaya tidak bocor.
+     */
+    private fun isBundled(): JSONObject {
+        val bundled = isBundledAvailable()
+        return JSONObject().put("ok", true).put("bundled", bundled)
+    }
+
+    /** True bila asset rootfs+opencode bundled KEDUANYA tersedia (lite: false). */
+    private fun isBundledAvailable(): Boolean {
+        val rootfsAsset = bundledAssetAny("rootfs.tar.gz", "rootfs.tar")
+        val opencodeAsset = bundledAssetAny("opencode", "opencode.gz", "opencode.bin")
+        val available = rootfsAsset != null && opencodeAsset != null
+        rootfsAsset?.first?.close()
+        opencodeAsset?.first?.close()
+        return available
     }
 
     /**
@@ -679,20 +767,27 @@ class RuntimePlugin(private val context: Context) {
     }
 
     /**
-     * Ekstraksi tar.gz dengan GZIPInputStream + parser tar manual (stdlib + java.util.zip).
+     * Ekstraksi tar.gz / tar-plain dengan deteksi otomatis: GZIPInputStream
+     * dibungkus HANYA bila magic bytes 1f 8b terbaca (gzip); tar plain
+     * (asset CI rootfs.tar) dialirkan langsung ke parser tar — FIX kasus
+     * v0.2.0 di mana extractTarGz lama membungkus GZIPInputStream secara
+     * unconditional dan ZipException pada tar plain.
      *
      * Callback kemajuan membawa byte NYATA yang sudah ditulis ke disk
      * (akumulasi ukuran isi entri tar), bukan persen buta — dipakai detail
      * "ekstraksi rootfs: 45,2 MB terekstrak".
      */
-    private fun extractTarGz(
+    private fun extractTarAuto(
         tarFile: File,
         destDir: File,
         onProgress: (pct: Int, extractedBytes: Long) -> Unit,
     ) {
         val total = tarFile.length().toDouble()
-        java.util.zip.GZIPInputStream(tarFile.inputStream(), BUFFER_SIZE).use { gz ->
-            extractTar(gz, destDir, total, onProgress)
+        val input = tarFile.inputStream()
+        val stream: java.io.InputStream =
+            if (isGzipFile(tarFile)) java.util.zip.GZIPInputStream(input, BUFFER_SIZE) else input
+        stream.use { s ->
+            extractTar(s, destDir, total, onProgress)
         }
     }
 
@@ -804,10 +899,16 @@ class RuntimePlugin(private val context: Context) {
 
     private fun pad512(size: Long): Long = if (size == 0L) 0L else ((size + 511) / 512) * 512
 
-    /** Deteksi magic bytes gzip (1f 8b) — membedakan tarball gzip vs biner mentah. */
+    /** Deteksi magic bytes gzip (1f 8b) — membedakan tarball gzip vs biner mentah.
+     *  FIX signed-byte: Byte 0x8b di Java/Kotlin = -117 (signed) — perbandingan
+     *  lama `magic[1].toInt() == 0x8b` (139) SELALU false sehingga tar.gz
+     *  terdeteksi "bukan gzip" dan stream mentah dialirkan ke parser tar
+     *  (header sampah, "File name too long"). Mask 0xFF dulu sebandingkan. */
     private fun isGzipFile(file: File): Boolean = file.inputStream().use { input ->
         val magic = ByteArray(2)
-        input.read(magic) == 2 && magic[0].toInt() == 0x1f && magic[1].toInt() == 0x8b
+        input.read(magic) == 2 &&
+            (magic[0].toInt() and 0xFF) == 0x1f &&
+            (magic[1].toInt() and 0xFF) == 0x8b
     }
 
     /** SHA256 file sebagai hex — dipakai verifikasi rootfs unduhan. */

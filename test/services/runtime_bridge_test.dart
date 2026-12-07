@@ -85,6 +85,46 @@ void main() {
     });
   });
 
+  group('RuntimeBridge — isBundled', () {
+    test('kunci bundled:true terparse menjadi true', () async {
+      _mockBridge([
+        ('isBundled', {}, () => <String, dynamic>{'ok': true, 'bundled': true}),
+      ]);
+      expect(await bridge.isBundled(), isTrue);
+    });
+
+    test('kunci bundled:false dengan ok:true tetap false', () async {
+      _mockBridge([
+        (
+          'isBundled',
+          {},
+          () => <String, dynamic>{'ok': true, 'bundled': false},
+        ),
+      ]);
+      expect(await bridge.isBundled(), isFalse);
+    });
+
+    test('fallback kunci ok:true saat bundled hilang (Kotlin lama)', () async {
+      _mockBridge([
+        ('isBundled', {}, () => <String, dynamic>{'ok': true}),
+      ]);
+      expect(await bridge.isBundled(), isTrue);
+    });
+
+    test('hasil null → false (bukan lempar)', () async {
+      _mockBridge([
+        ('isBundled', {}, null),
+      ]);
+      expect(await bridge.isBundled(), isFalse);
+    });
+
+    test('metode tak terdaftar (Kotlin lama) → false tanpa lempar', () async {
+      // Tidak ada mock terdaftar → MethodChannel menjatuhkan
+      // MissingPluginException; isBundled mendegradasinya menjadi false.
+      expect(await bridge.isBundled(), isFalse);
+    });
+  });
+
   group('RuntimeBridge — startServer', () {
     test('sukses {ok, pid, port} terparse ServerStatus running', () async {
       _mockBridge([

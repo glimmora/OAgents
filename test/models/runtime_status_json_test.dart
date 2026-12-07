@@ -79,6 +79,44 @@ void main() {
       });
       expect(s.sizeBytes, 73000000);
     });
+
+    test('bundled:true terbaca; installed tetap terpisah', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': false,
+        'ok': true,
+        'bundled': true,
+      });
+      expect(s.bundled, isTrue);
+      expect(s.installed, isFalse);
+    });
+
+    test('bundled false/hilang → default aman false', () {
+      expect(
+        RootfsStatus.fromJson(<String, dynamic>{
+          'installed': false,
+          'ok': true,
+          'bundled': false,
+        }).bundled,
+        isFalse,
+      );
+      expect(
+        RootfsStatus.fromJson(<String, dynamic>{'installed': false}).bundled,
+        isFalse,
+      );
+      expect(
+        RootfsStatus.fromJson(const <String, dynamic>{}).bundled,
+        isFalse,
+      );
+    });
+
+    test('bundled non-bool ("true" teks) → false, tidak melempar', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': false,
+        'ok': true,
+        'bundled': 'true',
+      });
+      expect(s.bundled, isFalse);
+    });
   });
 
   group('RootfsStatus — jalur string-JSON (kontrak toleran)', () {
@@ -101,6 +139,13 @@ void main() {
       expect(s.ok, isFalse);
       expect(s.installed, isFalse);
       expect(s.version, '');
+    });
+
+    test('string JSON dengan bundled:true → bundled terbaca', () {
+      final raw = '{"installed":false,"ok":true,"bundled":true}';
+      final map = (jsonDecode(raw) as Map<String, dynamic>);
+      final s = RootfsStatus.fromJson(map);
+      expect(s.bundled, isTrue);
     });
   });
 

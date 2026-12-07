@@ -48,6 +48,13 @@ class _FakeRuntimeBridge extends RuntimeBridge {
   /// gerbang ini selesai — meniru native yang lambat supaya _busy terlihat.
   Completer<void>? startGate;
 
+  /// Jawaban isBundled() — default false (tidak ada bundel).
+  bool bundled = false;
+
+  /// Penghitung panggilan installRootfs — dipakai tes pemasangan
+  /// otomatis (harus tepat sekali, tidak berulang oleh poll).
+  int installCalls = 0;
+
   StreamController<ProgressEvent>? _progress;
 
   @override
@@ -57,11 +64,15 @@ class _FakeRuntimeBridge extends RuntimeBridge {
   Future<ServerStatus> serverStatus() async => server;
 
   @override
+  Future<bool> isBundled() async => bundled;
+
+  @override
   Stream<ProgressEvent> installRootfs({
     String? rootfsUrl,
     String? opencodeUrl,
     String? version,
   }) {
+    installCalls++;
     final c = StreamController<ProgressEvent>();
     _progress = c;
     return c.stream;
@@ -358,4 +369,113 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
   });
+
+  // ------------------------------------------------- pemasangan otomatis
+
+  testWidgets(
+    'bundled && !installed → pemasangan otomatis terpicu sekali saat '
+    'pembukaan (kartu unduhan 0% + bar tampil)',
+    (tester) async {
+      final bridge = _FakeRuntimeBridge(
+        rootfs: const RootfsStatus(
+          installed: false,
+          version: '',
+          sizeMB: 0,
+          ok: true,
+          bundled: true,
+        ),
+      );
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump(); // postFrameCallback → _refreshAll → auto-install
+      // Pemasangan terpicu tepat sekali: _maybeAutoInstall menandai tried
+      // sebelum invoke sehingga poll 5 detik tidak memicu ulang.
+      expect(bridge.installCalls, 1);
+      // Kartu progress instalasi existing: label tahap + 0% + bar.
+      expect(find.text('Mengunduh rootfs'), findsOneWidget);
+      expect(find.text('0%'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      // Baris info kartu lingkungan: bundel siap memasang otomatis.
+      expect(
+        find.textContaining('Bundel siap — memasang otomatis'),
+        findsOneWidget,
+      );
+      // Poll 5 detik tidak menambah panggilan instalasi.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 5));
+      expect(bridge.installCalls, 1);
+      // Selesaikan stream supaya layar bersih sebelum unmount.
+      bridge.selesaikan();
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'bundled false && tidak ada bundel → pemasangan otomatis TIDAK terpicu',
+    (tester) async {
+      final bridge = _FakeRuntimeBridge(); // rootfs default: bundled false
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump();
+      await tester.pump(); // fallback isBundled() (false) juga selesai
+      expect(bridge.installCalls, 0);
+      // Kartu progress tidak muncul: masih menunggu pengguna.
+      expect(find.text('0%'), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'field bundled kosong (Kotlin lama) → fallback isBundled() true '
+    'memantik pemasangan otomatis',
+    (tester) async {
+      // rootfsStatus tidak membawa field bundled → layar bertanya lewat
+      // isBundled() yang membalas true.
+      final bridge = _FakeRuntimeBridge()
+        ..bundled = true; // rootfs.bundled masih false (field kosong)
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump();
+      await tester.pump(); // _maybeAutoInstall → fallback isBundled()
+      expect(bridge.installCalls, 1);
+      expect(find.text('Mengunduh rootfs'), findsOneWidget);
+      expect(find.text('0%'), findsOneWidget);
+      bridge.selesaikan();
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'bundled && installed → tidak memasang ulang otomatis',
+    (tester) async {
+      // Rootfs sudah terpasang dan bundel tetap ada — tidak boleh ada
+      // instalasi ulang saat app dibuka.
+      final bridge = _FakeRuntimeBridge(
+        rootfs: const RootfsStatus(
+          installed: true,
+          version: '2.4.1',
+          sizeMB: 78,
+          ok: true,
+          bundled: true,
+        ),
+      );
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump();
+      await tester.pump(); // _maybeAutoInstall mengecek: sudah terpasang
+      expect(bridge.installCalls, 0);
+      expect(find.text('0%'), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      // Kartu lingkungan tetap menampilkan Terpasang, bukan baris bundel.
+      expect(find.textContaining('Bundel siap'), findsNothing);
+      expect(
+        find.textContaining('Terpasang — opencode 2.4.1'),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
 }

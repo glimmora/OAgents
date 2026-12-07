@@ -206,9 +206,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-selftest-apk
-          # BUILD SELF-TEST = --release → output app-release.apk (AOT 17.8MB).
-          # Bug historis 5e6fe3a/1ca5059: path masih app-debug.apk (JIT 90MB)
-          # sehingga e2e selalu meng-install APK debug → am start timeout.
+          # BUILD SELF-TEST = --release → output app-lite-release.apk (AOT
+          # 17.8MB). Bug historis 5e6fe3a/1ca5059: path masih app-debug.apk
+          # (JIT 90MB) sehingga e2e selalu meng-install APK debug →
+          # am start timeout.
           path: build/app/outputs/flutter-apk/app-lite-release.apk
           if-no-files-found: error
 

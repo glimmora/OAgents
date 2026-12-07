@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 
 import 'package:oagents/models/runtime_status.dart';
@@ -33,6 +34,30 @@ class RuntimeBridge {
   Future<RootfsStatus> rootfsStatus() async {
     final raw = await _invoke('rootfsStatus');
     return RootfsStatus.fromJson(_ensureMap(raw));
+  }
+
+  /// `isBundled` — cek apakah berkas rootfs dibundel di dalam APK (assets),
+  /// dipakai layar runtime untuk memasang otomatis tanpa unduh.
+  ///
+  /// Konsisten dengan `rootfsStatus`: hasil Map ATAU string-JSON (lama) sama
+  ///-sama diterima lewat `_ensureMapOrNull`. Kunci `bundled` diutamakan,
+  /// fallback `ok` untuk Kotlin yang hanya membalas `{ok:true}`. Semua
+  /// kegagalan kanal (Kotlin belum mendaftarkan metode / PlatformException /
+  /// null / format aneh) didegradasi menjadi `false` + satu baris log —
+  /// jalan pintas ini tidak boleh mematikan layar runtime.
+  Future<bool> isBundled() async {
+    try {
+      final map = _ensureMapOrNull(await _invoke('isBundled'));
+      if (map == null) return false;
+      // Kunci `bundled` eksplisit menang; fallback `ok` hanya bila kunci
+      // utama tidak dikirim (Kotlin lama membalas {ok:true} saja).
+      final bundled = map['bundled'];
+      if (bundled != null) return bundled == true;
+      return map['ok'] == true;
+    } catch (e) {
+      debugPrint('isBundled tidak tersedia dari native: $e');
+      return false;
+    }
   }
 
   /// `installRootfs` — unduh → verifikasi → ekstrak → pasang.

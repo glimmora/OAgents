@@ -103,11 +103,67 @@ android {
         }
     }
 
+    // ---- Product flavors: lite vs bundled ---------------------------------
+    // Dua varian distribusi OAgents (dimension "bundle"):
+    //  - lite    : perilaku lama — APK kecil, rootfs (~73MB) + opencode
+    //              (~100-150MB) diunduh saat pertama kali ke filesDir.
+    //  - bundled : rootfs tarball + biner opencode dibundel sebagai ASSET
+    //              di dalam APK (install offline penuh, APK ~150-200MB).
+    //
+    // Asset flavor bundled TIDAK perlu srcDirs manual: AGP otomatis
+    // memasukkan direktori source set flavor `src/<flavor>/assets` —
+    // CI menaruh file di android/app/src/bundled/assets/bundled/:
+    //    rootfs.tar.gz (tarball Debian 13 arm64),
+    //    opencode       (biner hasil ekstrak tarball),
+    //    opencode.version, rootfs.sha256.
+    // File besar itu HIDUP DI FILESYSTEM CI SAAT BUILD (lihat release.yml
+    // "Siapkan aset varian bundled") — tidak pernah di-commit (.gitignore
+    // sudah menutup *.tar.gz; folder src/bundled kosong di repo).
+    //
+    // applicationId SAMA untuk kedua flavor (tidak di-suffix) — keduanya
+    // tidak terpasang berdampingan; label launcher dibedakan lewat
+    // resValue app_name (aktif saat manifest memakai @string/app_name).
+    //
+    // Setelah flavor ada, task gradle tanpa flavor (assembleRelease)
+    // TIDAK ADA lagi — semua perintah build HARUS menyebut
+    // --flavor lite|bundled (flutter build apk --flavor lite ...).
+    // Lint per-variant (lintVitalLiteRelease) dibuat otomatis oleh AGP.
+    flavorDimensions += "bundle"
+    productFlavors {
+        create("lite") {
+            dimension = "bundle"
+            // Label sama dengan manifest saat ini ("OAgents").
+            resValue("string", "app_name", "OAgents")
+        }
+        create("bundled") {
+            dimension = "bundle"
+            // Label varian bundling (dipakai bila manifest mereferensikan
+            // @string/app_name; manifest literal "OAgents" tidak diubah
+            // dalam task ini).
+            resValue("string", "app_name", "OAgents (Bundled)")
+            // src/bundled/assets otomatis termasuk source set flavor ini.
+        }
+    }
     // ---- Split per ABI ----------------------------------------------------
     // flutter build apk --split-per-abi mengirim -Psplit-per-abi=true;
     // OAgents hanya arm64-v8a (proot/opencode/rootfs arm64) — armeabi-v7a
     // dan x86_64 tidak didukung lagi, universal dimatikan supaya APK
-    // tidak membawa native lib ABI lain.
+    // tidak membawa native lib ABI lain. Splits berlaku untuk SEMUA
+    // flavor (lite & bundled) — tidak ada konflik dengan productFlavors.
+    // FIX F1: asset bundled (rootfs.tar.gz, opencode) HARUS noCompress —
+    // aapt2 default mengkompresi file non-media; openFd pada asset
+    // terkompresi melempar FileNotFoundException. Kotlin sudah punya
+    // fallback assets.open(), tapi noCompress membuat openFd (panjang
+    // diketahui → progress akurat) tetap jalan.
+    androidResources {
+        noCompress += listOf("gz", "tgz", "tar", "bin")
+    }
+    // Biner "opencode" tanpa ekstensi: tambahkan genc rules ekstensi.
+    packaging {
+        jniLibs {
+            keepDebugSymbols += listOf("**/opencode")
+        }
+    }
     splits {
         abi {
             isEnable = gradle.startParameter.projectProperties["split-per-abi"] == "true"

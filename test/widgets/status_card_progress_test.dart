@@ -1,6 +1,8 @@
 // Uji widget StatusCard — kontrak progress hasil commit c57e814:
 // persen besar saat determinate, bar indeterminate (value null) tanpa persen,
 // judul lebih besar saat emphasized, dan trailing tetap dirender.
+// Tambahan kontrak info-jelas: baris `info` (angka penting: MB/kecepatan)
+// dirender lebih menonjol dari detail dan tidak dirender bila kosong.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oagents/widgets/status_card.dart';
@@ -29,6 +31,48 @@ void main() {
     );
     expect(bar.value, 0.45);
   });
+
+  testWidgets(
+    'info terisi → baris angka tampil dengan angka tabular + ikon data',
+    (tester) async {
+      await tester.pumpWidget(_wrap(const StatusCard(
+        title: 'Mengunduh rootfs',
+        info: '12,4 MB / 73,2 MB (1,8 MB/s)',
+        detail: 'rootfs dari mirror',
+        icon: 'download',
+        tone: StatusTone.run,
+        progress: 17,
+        emphasized: true,
+      )));
+      // Baris info angka jelas tampil utuh.
+      expect(find.text('12,4 MB / 73,2 MB (1,8 MB/s)'), findsOneWidget);
+      // Detail kalimat biasa tetap tampil di bawahnya.
+      expect(find.text('rootfs dari mirror'), findsOneWidget);
+      // Angka pakai tabular figures supaya tidak goyang saat berubah.
+      final infoText = tester.widget<Text>(
+        find.text('12,4 MB / 73,2 MB (1,8 MB/s)'),
+      );
+      expect(
+        infoText.style?.fontFeatures,
+        contains(const FontFeature.tabularFigures()),
+      );
+      expect(find.byIcon(Icons.straighten_outlined), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'info null/kosong → baris info tidak dirender (tanpa celah kosong)',
+    (tester) async {
+      await tester.pumpWidget(_wrap(const StatusCard(
+        title: 'Lingkungan rootfs',
+        detail: 'Memeriksa status pemasangan…',
+        icon: 'runtime',
+      )));
+      expect(find.byIcon(Icons.straighten_outlined), findsNothing);
+      // Tidak ada teks kosong tersisa di kartu.
+      expect(find.text(''), findsNothing);
+    },
+  );
 
   testWidgets(
       'progress=null + indeterminate=true → LinearProgressIndicator value null '

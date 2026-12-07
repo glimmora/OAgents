@@ -52,24 +52,43 @@ class _ChatScreenState extends State<ChatScreen> {
     final controller = context.watch<ChatController>();
     _jumpOnNewMessages(controller);
     final scheme = Theme.of(context).colorScheme;
+    // Titik status koneksi: hijau bila ada sesi aktif, abu bila belum —
+    // badge kecil selalu terlihat di AppBar supaya pengguna tahu statusnya.
+    final connected = controller.sessionId != null;
     return Scaffold(
       appBar: AppBar(
         title: const Text('OAgents'),
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),
-            child: controller.sessionId == null
-                ? const Text(
-                    'tanpa sesi',
-                    style: TextStyle(fontSize: 12),
-                  )
-                : Text(
-                    'sesi: ${_shortId(controller.sessionId!)}',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: scheme.onSurface.withOpacity(0.6),
-                    ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: connected
+                        ? const Color(0xFF6FBF8B)
+                        : scheme.onSurface.withOpacity(0.35),
                   ),
+                ),
+                const SizedBox(width: 6),
+                controller.sessionId == null
+                    ? const Text(
+                        'tanpa sesi',
+                        style: TextStyle(fontSize: 12),
+                      )
+                    : Text(
+                        'sesi: ${_shortId(controller.sessionId!)}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: scheme.onSurface.withOpacity(0.6),
+                        ),
+                      ),
+              ],
+            ),
           ),
         ],
       ),
@@ -167,6 +186,11 @@ class _MessageTile extends StatelessWidget {
     }
     final isUser = message.role == ChatRole.user;
     final scheme = Theme.of(context).colorScheme;
+    // Warna bubble tegas beda: pengguna = accent tembus pandang, agent =
+    // permukaan kartu gelap — tidak mungkin tertukar, plus label peran
+    // kecil di atas tiap bubble.
+    final bubbleColor =
+        isUser ? scheme.primary.withOpacity(0.30) : scheme.surfaceContainerLow;
     return Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
@@ -176,9 +200,10 @@ class _MessageTile extends StatelessWidget {
           maxWidth: MediaQuery.of(context).size.width * 0.78,
         ),
         decoration: BoxDecoration(
-          color: isUser
-              ? scheme.primary.withOpacity(0.18)
-              : scheme.surfaceContainerLow,
+          color: bubbleColor,
+          border: isUser
+              ? Border.all(color: scheme.primary.withOpacity(0.55))
+              : null,
           borderRadius: BorderRadius.only(
             topLeft: const Radius.circular(14),
             topRight: const Radius.circular(14),
@@ -189,6 +214,18 @@ class _MessageTile extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            Text(
+              isUser ? 'Anda' : 'Agent',
+              style: TextStyle(
+                color: isUser
+                    ? scheme.primary
+                    : scheme.onSurface.withOpacity(0.55),
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.3,
+              ),
+            ),
+            const SizedBox(height: 4),
             if (message.text.isNotEmpty)
               Text(
                 message.text,
@@ -293,40 +330,71 @@ class _InputBar extends StatelessWidget {
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-        child: Row(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: TextField(
-                controller: controller,
-                minLines: 1,
-                maxLines: 4,
-                textInputAction: TextInputAction.newline,
-                decoration: InputDecoration(
-                  hintText: 'Tulis pesan ke agent…',
-                  filled: true,
-                  fillColor: scheme.surfaceContainerLow,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(24),
-                    borderSide: BorderSide.none,
-                  ),
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 10,
+            // Indikator "Mengirim…" jelas: bukan hanya spinner kecil di
+            // tombol — baris status koneksi eksplisit di atas input.
+            if (sending)
+              Padding(
+                padding: const EdgeInsets.only(left: 6, bottom: 4),
+                child: Row(
+                  children: [
+                    const SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Mengirim… menghubungkan & menunggu balasan agent',
+                      style: TextStyle(
+                        color: scheme.onSurface.withOpacity(0.7),
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: controller,
+                    minLines: 1,
+                    maxLines: 4,
+                    textInputAction: TextInputAction.newline,
+                    enabled: !sending,
+                    decoration: InputDecoration(
+                      hintText: 'Tulis pesan ke agent…',
+                      filled: true,
+                      fillColor: scheme.surfaceContainerLow,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: BorderSide.none,
+                      ),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                    ),
+                    onSubmitted: (_) => onSend(),
                   ),
                 ),
-                onSubmitted: (_) => onSend(),
-              ),
-            ),
-            const SizedBox(width: 8),
-            IconButton.filled(
-              onPressed: sending ? null : onSend,
-              icon: sending
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.send),
+                const SizedBox(width: 8),
+                IconButton.filled(
+                  onPressed: sending ? null : onSend,
+                  tooltip: sending ? 'Sedang mengirim' : 'Kirim pesan',
+                  icon: sending
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.send),
+                ),
+              ],
             ),
           ],
         ),

@@ -59,6 +59,30 @@ RuntimeStage stageFromString(String? raw) {
   }
 }
 
+/// Format jumlah byte menjadi teks manusiawi Bahasa Indonesia
+/// (kB/MB/GB, koma desimal; 1 kB = 1024 B). Mengembalikan null bila
+/// [bytes] null/negatif — pemanggil (UI) memutuskan fallback tampilannya.
+/// Contoh: `formatBytes(13000000)` → `'12,4 MB'`.
+///
+/// [decimal] memakai basis 1000 (konvensi SI kecepatan jaringan) alih-alih
+/// 1024 — dipakai [ProgressEvent.speedText] supaya 1.800.000 B/s tampil
+/// '1,8 MB/s', bukan '1,7 MB/s' (ukuran berkas tetap basis 1024).
+String? formatBytes(int? bytes, {bool decimal = false}) {
+  if (bytes == null || bytes < 0) return null;
+  const units = ['B', 'kB', 'MB', 'GB', 'TB'];
+  final step = decimal ? 1000.0 : 1024.0;
+  var value = bytes.toDouble();
+  var unit = 0;
+  while (value >= step && unit < units.length - 1) {
+    value /= step;
+    unit++;
+  }
+  final text = value >= 100 || unit == 0
+      ? value.round().toString()
+      : value.toStringAsFixed(1);
+  return '${text.replaceAll('.', ',')} ${units[unit]}';
+}
+
 /// Snapshot status pemasangan rootfs + biner opencode (metode `rootfsStatus`).
 @immutable
 class RootfsStatus {
@@ -67,6 +91,7 @@ class RootfsStatus {
     required this.version,
     required this.sizeMB,
     required this.ok,
+    this.sizeBytes,
   });
 
   factory RootfsStatus.fromJson(Map<String, dynamic> json) {
@@ -75,6 +100,7 @@ class RootfsStatus {
       version: _asString(json['version']),
       sizeMB: _asDouble(json['sizeMB']),
       ok: json['ok'] == true,
+      sizeBytes: _asIntOrNull(json['sizeBytes']),
     );
   }
 
@@ -83,9 +109,21 @@ class RootfsStatus {
   final double sizeMB;
   final bool ok;
 
+  /// Ukuran rootfs dalam byte penuh (Long Kotlin) — null bila Kotlin versi
+  /// lama belum mengirimnya (toleran absen). [sizeMB] lama tetap dipakai
+  /// untuk kompatibilitas.
+  final int? sizeBytes;
+
   static String _asString(Object? v) => v == null ? '' : v.toString();
   static double _asDouble(Object? v) =>
       v is num ? v.toDouble() : double.tryParse(v.toString()) ?? 0;
+
+  static int? _asIntOrNull(Object? v) {
+    if (v == null) return null;
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    return int.tryParse(v.toString());
+  }
 }
 
 /// Snapshot status server opencode (metode `serverStatus`).
@@ -142,6 +180,9 @@ class ProgressEvent {
     this.rawStage = '',
     required this.pct,
     required this.detail,
+    this.downloaded,
+    this.total,
+    this.bps,
   });
 
   factory ProgressEvent.fromJson(Map<String, dynamic> json) {
@@ -151,6 +192,9 @@ class ProgressEvent {
       rawStage: rawStage,
       pct: _clampPct(json['pct']),
       detail: json['detail']?.toString() ?? '',
+      downloaded: _asIntOrNull(json['downloaded']),
+      total: _asIntOrNull(json['total']),
+      bps: _asIntOrNull(json['bps']),
     );
   }
 
@@ -164,6 +208,32 @@ class ProgressEvent {
   final int pct;
   final String detail;
 
+  /// Byte terunduh (Long Kotlin, kunci `downloaded`) — null bila event tidak
+  /// membawanya (tahap non-unduh / Kotlin lama).
+  final int? downloaded;
+
+  /// Total byte unduhan (kunci `total`) — null bila tidak dikirim; Kotlin
+  /// mengirim -1 bila server tidak memberi Content-Length (lihat
+  /// `connection.contentLengthLong`).
+  final int? total;
+
+  /// Kecepatan unduh dalam byte per detik (kunci `bps`) — null bila absent.
+  final int? bps;
+
+  /// `downloaded` terformat manusiawi ('12,4 MB') — null bila absent.
+  String? get downloadedText => formatBytes(downloaded);
+
+  /// `total` terformat manusiawi ('73,2 MB') — null bila absent.
+  String? get totalText => formatBytes(total);
+
+  /// Kecepatan terformat ('1,8 MB/s') — null bila [bps] absent.
+  /// Memakai basis 1000 (konvensi kecepatan jaringan) lewat
+  /// `formatBytes(..., decimal: true)`.
+  String? get speedText {
+    final text = formatBytes(bps, decimal: true);
+    return text == null ? null : '$text/s';
+  }
+
   /// Label tampilan: label Indonesia untuk tahap yang dikenal, atau nama
   /// mentahnya bila tahap tidak termuat di enum (fallback idle).
   String get displayLabel => stage == RuntimeStage.idle && rawStage.isNotEmpty
@@ -174,6 +244,13 @@ class ProgressEvent {
     final d = v is num ? v.toDouble() : double.tryParse(v.toString()) ?? 0;
     if (d.isNaN) return 0;
     return d.clamp(0, 100).round();
+  }
+
+  static int? _asIntOrNull(Object? v) {
+    if (v == null) return null;
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    return int.tryParse(v.toString());
   }
 }
 

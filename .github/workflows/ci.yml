@@ -178,8 +178,12 @@ jobs:
       - name: Pub get
         run: flutter pub get
 
-      - name: Build APK debug
-        run: flutter build apk --debug --dart-define=BUILD_NUMBER=${{ github.run_number }}
+      # Setelah productFlavors (lite/bundled) ada di app/build.gradle.kts,
+      # task assembleRelease polos tidak ada — WAJIB --flavor. CI cukup
+      # membangun varian "lite" (tanpa asset rootfs ~150-200MB) supaya
+      # hemat waktu/kuota runner; varian bundled dibangun release.yml.
+      - name: Build APK debug (flavor lite)
+        run: flutter build apk --debug --flavor lite --dart-define=BUILD_NUMBER=${{ github.run_number }}
 
       # APK self-test untuk e2e (runner x64 + emulator x86_64 TCG): dibangun
       # RELEASE-AOT android-x64 — bukti run 14eced0: am start APK DEBUG
@@ -189,13 +193,13 @@ jobs:
       # debugPinned (keystore debug deterministik di-repo, app/debug/) —
       # cocok dengan keystore runner e2e, installable di emulator.
       - name: Build APK self-test (E2E_SELF_TEST, x64 release-AOT)
-        run: flutter build apk --release --no-shrink --target-platform android-x64 --target=lib/main.dart --dart-define=E2E_SELF_TEST=true --dart-define=BUILD_NUMBER=${{ github.run_number }}
+        run: flutter build apk --release --no-shrink --flavor lite --target-platform android-x64 --target=lib/main.dart --dart-define=E2E_SELF_TEST=true --dart-define=BUILD_NUMBER=${{ github.run_number }}
 
       - name: Upload APK debug
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
-          path: build/app/outputs/flutter-apk/app-debug.apk
+          path: build/app/outputs/flutter-apk/app-lite-debug.apk
           if-no-files-found: error
 
       - name: Upload APK self-test
@@ -205,7 +209,7 @@ jobs:
           # BUILD SELF-TEST = --release → output app-release.apk (AOT 17.8MB).
           # Bug historis 5e6fe3a/1ca5059: path masih app-debug.apk (JIT 90MB)
           # sehingga e2e selalu meng-install APK debug → am start timeout.
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: build/app/outputs/flutter-apk/app-lite-release.apk
           if-no-files-found: error
 
   # ---------------------------------------------------------------- e2e
@@ -256,7 +260,7 @@ jobs:
           # 04:29. Install sukses sendiri sudah bukti package service hidup
           # (install = operasi package manager penuh). Langsung am start.
           script: |
-            n=0; until adb install -r app-release.apk; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "install gagal 10x — system_server tidak pulih."; exit 1; fi; echo "install percobaan $n gagal — tunggu 30 dtk."; sleep 30; done; echo "APK terpasang"
+            n=0; until adb install -r app-lite-release.apk; do n=$((n+1)); if [ "$n" -ge 10 ]; then echo "install gagal 10x — system_server tidak pulih."; exit 1; fi; echo "install percobaan $n gagal — tunggu 30 dtk."; sleep 30; done; echo "APK terpasang"
             adb shell am start -W -n com.glimmora.oagents/.MainActivity | grep -E "Status|TotalTime" || true
             adb shell sleep 30
             n=0; until adb logcat -d -s OAgentsE2E 2>/dev/null | grep -q "E2E: selesai"; do n=$((n+1)); if [ "$n" -ge 12 ]; then echo "logcat tak kunjung berisi E2E — berhenti."; exit 1; fi; echo "self-test belum selesai percobaan $n — tunggu 30 dtk."; sleep 30; adb shell am start -W -n com.glimmora.oagents/.MainActivity >/dev/null 2>&1 || true; done

@@ -165,6 +165,7 @@ class RuntimeBridge {
     return ProxyResponse(
       status: _toInt(map['status']),
       body: map['body']?.toString() ?? '',
+      contentLength: _toIntOrNull(map['contentLength']),
     );
   }
 
@@ -230,6 +231,16 @@ class RuntimeBridge {
     if (v is num) return v.toInt();
     return int.tryParse(v.toString()) ?? 0;
   }
+
+  /// Seperti [_toInt] tetapi null bila [v] null / tak terparse — dipakai
+  /// untuk field opsional (mis. `contentLength` httpProxy) supaya Kotlin
+  /// lama yang belum mengirimnya tidak dipaksa jadi 0.
+  static int? _toIntOrNull(dynamic v) {
+    if (v == null) return null;
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    return int.tryParse(v.toString());
+  }
 }
 
 /// Eksepsi bridge — membungkus `{ok:false, error}` dari Kotlin.
@@ -258,10 +269,18 @@ class ExecResult {
 
 /// Hasil `httpProxy` — status HTTP + body string.
 class ProxyResponse {
-  const ProxyResponse({required this.status, required this.body});
+  const ProxyResponse({
+    required this.status,
+    required this.body,
+    this.contentLength,
+  });
 
   final int status;
   final String body;
+
+  /// `Content-Length` dari respons server (byte) — null bila Kotlin versi
+  /// lama belum mengirimnya (toleran absen, tidak dipaksa 0).
+  final int? contentLength;
 
   bool get isOk => status >= 200 && status < 300;
 }

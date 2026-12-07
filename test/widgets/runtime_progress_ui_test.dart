@@ -30,16 +30,19 @@ import 'package:provider/provider.dart';
 /// installRootfs mengembalikan stream yang dikendalikan test lewat
 /// [emit] dan [selesaikan] supaya tiap event sempat dirender layar.
 class _FakeRuntimeBridge extends RuntimeBridge {
-  _FakeRuntimeBridge({RootfsStatus? rootfs})
+  _FakeRuntimeBridge({RootfsStatus? rootfs, ServerStatus? server})
       : rootfs = rootfs ??
             const RootfsStatus(
               installed: false,
               version: '',
               sizeMB: 0,
               ok: true,
-            );
+            ),
+        server = server ??
+            const ServerStatus(running: false, pid: 0, port: 0, upMs: 0);
 
   final RootfsStatus rootfs;
+  final ServerStatus server;
 
   /// Gerbang startServer: bila terisi, panggilan startServer menunggu
   /// gerbang ini selesai — meniru native yang lambat supaya _busy terlihat.
@@ -51,8 +54,7 @@ class _FakeRuntimeBridge extends RuntimeBridge {
   Future<RootfsStatus> rootfsStatus() async => rootfs;
 
   @override
-  Future<ServerStatus> serverStatus() async =>
-      const ServerStatus(running: false, pid: 0, port: 0, upMs: 0);
+  Future<ServerStatus> serverStatus() async => server;
 
   @override
   Stream<ProgressEvent> installRootfs({
@@ -114,6 +116,9 @@ void main() {
       rawStage: 'downloading',
       pct: 45,
       detail: 'rootfs 12/28 MB',
+      downloaded: 12400000,
+      total: 28800000,
+      bps: 1800000,
     ));
     await tester.pump();
     expect(find.text('45%'), findsOneWidget);
@@ -124,11 +129,95 @@ void main() {
     // Label tahap Indonesia + baris detail ikut tampil di kartu.
     expect(find.text('Mengunduh rootfs'), findsOneWidget);
     expect(find.text('rootfs 12/28 MB'), findsOneWidget);
+    // Baris angka manusiawi (info): byte terunduh/total + kecepatan —
+    // kontrak "semua info jelas": formatBytes 12.400.000 → '11,8 MB',
+    // 28.800.000 → '27,5 MB'; speedText basis 1000: 1.800.000 B/s →
+    // '1,8 MB/s'. Baris angka yang sama juga tercatat di log bootstrap →
+    // findsWidgets (bukan satu).
+    expect(
+      find.textContaining('11,8 MB / 27,5 MB'),
+      findsWidgets,
+    );
+    expect(find.textContaining('1,8 MB/s'), findsWidgets);
     bridge.selesaikan();
     await tester.pump();
     await tester.pumpWidget(const SizedBox()); // unmount → poll timer batal
     await tester.pump();
   });
+
+  testWidgets(
+    'downloading tanpa field byte (Kotlin lama) → fallback baris detail '
+    'ber-persen dipakai sebagai baris angka',
+    (tester) async {
+      final bridge = _FakeRuntimeBridge();
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump();
+      await tester.tap(find.text('Pasang Lingkungan'));
+      await tester.pump();
+      // Event gaya lama: hanya pct + detail "rootfs 45%" (tanpa byte).
+      bridge.emit(const ProgressEvent(
+        stage: RuntimeStage.downloading,
+        rawStage: 'downloading',
+        pct: 45,
+        detail: 'rootfs 45%',
+      ));
+      await tester.pump();
+      expect(find.text('45%'), findsOneWidget);
+      // Detail ber-angka dipromosikan ke baris info persis sekali —
+      // baris detail tidak dicetak dobel (angka sudah mewakilinya).
+      expect(find.text('rootfs 45%'), findsOneWidget);
+      bridge.selesaikan();
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'kartu server berjalan → baris info "Port · PID · aktif" telas jelas',
+    (tester) async {
+      // Server hidup 5 menit di port 4096, pid 1234.
+      final bridge = _FakeRuntimeBridge(
+        rootfs: const RootfsStatus(
+          installed: true,
+          version: '2.4.1',
+          sizeMB: 78,
+          ok: true,
+        ),
+        server: const ServerStatus(
+          running: true,
+          pid: 1234,
+          port: 4096,
+          upMs: 5 * 60 * 1000,
+        ),
+      );
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump();
+      // Kontrak "semua info jelas": port, PID, uptime sebagai baris angka.
+      expect(find.textContaining('Port 4096'), findsOneWidget);
+      expect(find.textContaining('PID 1234'), findsOneWidget);
+      expect(find.textContaining('aktif 00:05:00'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'kartu server berhenti / data null → tanpa baris info kosong',
+    (tester) async {
+      final bridge = _FakeRuntimeBridge();
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump();
+      // serverStatus() null dari fake default masih menunggu — cukup
+      // pastikan tidak ada teks kosong di seluruh layar; server berhenti
+      // tidak merender baris "Port null" dsb.
+      expect(find.text(''), findsNothing);
+      expect(find.textContaining('Tidak berjalan'), findsOneWidget);
+      expect(find.textContaining('Port —'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
 
   testWidgets(
       'stage verifying → label "Memverifikasi checksum" tampil di kartu',
@@ -166,6 +255,10 @@ void main() {
     );
     await tester.pumpWidget(_app(bridge));
     await tester.pump();
+    // Kartu lingkungan terpasang menampilkan ukuran jelas: tanpa
+    // sizeBytes, sizeMB 78 → '78,0 MB' (label ukuran manusiawi).
+    expect(find.textContaining('78,0 MB'), findsOneWidget);
+    expect(find.textContaining('Terpasang — opencode 2.4.1'), findsOneWidget);
     await tester.tap(find.text('Pasang Lingkungan'));
     await tester.pump();
     bridge.emit(const ProgressEvent(
@@ -199,6 +292,32 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
   });
+
+  testWidgets(
+    'kartu lingkungan sizeBytes (Kotlin baru) → ukuran byte terformat jelas',
+    (tester) async {
+      // 246.800.000 byte ≈ 235,4 MB — ukuran realistis rootfs terpasang.
+      final bridge = _FakeRuntimeBridge(
+        rootfs: const RootfsStatus(
+          installed: true,
+          version: '2.4.1',
+          sizeMB: 235,
+          ok: true,
+          sizeBytes: 246800000,
+        ),
+      );
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump();
+      // sizeBytes menang atas sizeMB: baris info "Terpasang — opencode
+      // 2.4.1 · 235 MB" (235,36 MB → pembulatan 235, ≥100 tanpa desimal).
+      expect(
+        find.textContaining('Terpasang — opencode 2.4.1 · 235 MB'),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
 
   testWidgets(
       'tombol Mulai Server saat _busy → kartu "Menjalankan…" + bar '

@@ -24,7 +24,9 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * MethodChannel : oagents/runtime  (rootfsStatus, installRootfs, startServer,
  *                                   stopServer, serverStatus, execInRootfs, httpProxy)
- * EventChannel  : oagents/progress ({stage, pct, detail})
+ * EventChannel  : oagents/progress ({stage, pct, detail} + kolom opsional
+ *                                   downloaded/total/bps saat unduhan —
+ *                                   Dart lama tetap baca stage/pct/detail)
  *
  * Kontrak: docs/BRIDGE_CONTRACT.md
  *  - Semua argumen & hasil JSON (org.json bundel Android).
@@ -46,6 +48,12 @@ class RuntimePlugin(private val context: Context) {
         const val HTTP_TIMEOUT_MS = 15_000
         private const val READ_CHUNK = 16 * 1024
         private const val BUFFER_SIZE = 64 * 1024
+
+        // Ambang panci progress unduhan: minimal ~64 KB maju sejak panci
+        // terakhir (atau persen berubah) — jangan banjiri EventChannel
+        // dengan event tiap chunk 16 KB (syarat user: info jelas, bukan
+        // riuh). 64 KB = ukuran BUFFER_SIZE supaya "tiap buffer penuh".
+        private const val PROGRESS_BYTE_STEP = 64L * 1024
 
         // env.lock terkunci — dipakai bila Dart tidak mengirim argumen.
         // Rootfs Debian 13 arm64 (glibc) v2 — APT LENGKAP (pengguna bisa
@@ -219,11 +227,30 @@ class RuntimePlugin(private val context: Context) {
 
     private fun ok(): JSONObject = JSONObject().put("ok", true)
 
-    private fun emitProgress(stage: String, pct: Int, detail: String) {
+    /**
+     * Pancarkan event kemajuan. Kontrak lama {stage, pct, detail} TETAP ada
+     * (Dart lama hanya membaca tiga field itu); kolom baru opsional supaya
+     * UI bisa menampilkan angka mentah bila mau.
+     *
+     * @param downloaded bytes sudah diterima; null bila tak relevan (bukan unduhan).
+     * @param total      bytes total dari Content-Length; null/<=0 = tak diketahui.
+     * @param bps        kecepatan unduh rolling (bytes/detik); null bila tak dihitung.
+     */
+    private fun emitProgress(
+        stage: String,
+        pct: Int,
+        detail: String,
+        downloaded: Long? = null,
+        total: Long? = null,
+        bps: Long? = null,
+    ) {
         val event = JSONObject()
             .put("stage", stage)
             .put("pct", pct.coerceIn(0, 100))
             .put("detail", detail)
+        if (downloaded != null) event.put("downloaded", downloaded)
+        if (total != null && total > 0) event.put("total", total)
+        if (bps != null) event.put("bps", bps)
         Log.d(TAG, "progress $stage $pct% — $detail")
         try {
             // Kirim sebagai Map (codec → Map di Dart), bukan string JSON;
@@ -232,6 +259,65 @@ class RuntimePlugin(private val context: Context) {
         } catch (t: Throwable) {
             Log.w(TAG, "gagal emit progress: ${t.message}")
         }
+    }
+
+    /**
+     * Event kemajuan unduhan dengan detail STRING MANUSIAWI Bahasa Indonesia
+     * (syarat user: ukuran harus jelas — MB/KB/bytes + kecepatan):
+     * "rootfs 12,4 MB / 73,2 MB (1,8 MB/s)" — koma desimal Indonesia.
+     * Bila total tak diketahui: "rootfs 12,4 MB (ukuran total tak diketahui)".
+     * Catatan: bila downloadToFile memberi pct = -1 (indeterminate), pemanggil
+     * HARUS memetakannya dulu ke persen tampilan (emitProgress menerima 0-100).
+     */
+    private fun emitDownloadProgress(
+        stage: String,
+        pct: Int,
+        downloaded: Long,
+        total: Long,
+        bps: Long,
+        label: String,
+    ) {
+        val parts = StringBuilder(label)
+        parts.append(' ').append(formatBytes(downloaded))
+        if (total > 0) {
+            parts.append(" / ").append(formatBytes(total))
+        } else {
+            parts.append(" (ukuran total tak diketahui)")
+        }
+        if (bps > 0) {
+            parts.append(" (").append(formatBytes(bps)).append("/s)")
+        }
+        emitProgress(stage, pct, parts.toString(), downloaded, total, bps)
+    }
+
+    /**
+     * Format byte jadi teks ramah manusia, pilih satuan otomatis:
+     * B → KB → MB → GB (pembulatan 1 desimal, KOMA bukan titik — konvensi
+     * Indonesia). Manual tanpa Locale supaya tidak ada dependensi locale
+     * tambahan (Locale Indonesia bisa tidak terpasang di perangkat tan
+     * ekstra; hasil kita konsisten di semua perangkat).
+     */
+    private fun formatBytes(bytes: Long): String {
+        if (bytes < 1024L) return "${bytes} B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return "${oneDecimal(kb)} KB"
+        val mb = kb / 1024.0
+        if (mb < 1024.0) return "${oneDecimal(mb)} MB"
+        val gb = mb / 1024.0
+        return "${oneDecimal(gb)} GB"
+    }
+
+    /** Angka desimal string dengan koma Indonesia: 12.42 → "12,4". */
+    private fun oneDecimal(v: Double): String {
+        // Pembulatan ke 1 desimal manual (hindari String.format/Locale —
+        // hasil "1,5" di locale ID tapi "1.5" di US). Input selalu < 1024
+        // sehingga toLong() aman dari overflow.
+        val rounded = ((v * 10.0 + 0.5).toLong()).toDouble() / 10.0
+        val s = rounded.toString() // selalu bentuk "x.y" (maks 1 desimal)
+        val cut = s.indexOf('.')
+        val intPart = s.substring(0, cut)
+        val dec = s.substring(cut + 1, cut + 2) // 1 digit desimal
+        return "$intPart,$dec"
     }
 
     // --- HTTP util ---------------------------------------------------------
@@ -264,16 +350,23 @@ class RuntimePlugin(private val context: Context) {
 
 
     // --- rootfsStatus ------------------------------------------------------
+    // sizeMB (double) tetap dikirim demi Dart lama (runtime_status.dart
+    // membaca sizeMB); sizeBytes baru = bytes mentah Long supaya UI bisa
+    // memformat "73.234.567 B / 69,8 MB" presisi tanpa pembulatan MB.
+    // opencodeSizeBytes = ukuran biner opencode bila ada (0 bila tidak).
     private fun rootfsStatus(): JSONObject = try {
         val rootfs = File(context.filesDir, ROOTFS_DIR_NAME)
         val opencode = File(rootfs, OPENCODE_RELATIVE_PATH)
         val versionFile = File(rootfs, "opencode.version")
         val installed = opencode.exists() && opencode.canExecute() && rootfs.isDirectory
         val version = if (versionFile.isFile) versionFile.readText().trim() else ""
+        val sizeBytes = if (rootfs.isDirectory) dirSize(rootfs) else 0L
         JSONObject()
             .put("installed", installed)
             .put("version", version)
-            .put("sizeMB", if (rootfs.isDirectory) dirSize(rootfs) / (1024.0 * 1024.0) else 0.0)
+            .put("sizeMB", if (sizeBytes > 0) sizeBytes / (1024.0 * 1024.0) else 0.0)
+            .put("sizeBytes", sizeBytes)
+            .put("opencodeSizeBytes", if (opencode.isFile) opencode.length() else 0L)
             .put("ok", installed)
     } catch (t: Throwable) {
         okError(t)
@@ -306,60 +399,51 @@ class RuntimePlugin(private val context: Context) {
             if (rootfs.exists()) deleteRecursively(rootfs)
             if (!rootfs.mkdirs()) throw IOException("gagal membuat ${rootfs.path}")
 
-            // 1) Unduh rootfs Debian + biner opencode (progress dibagi dua).
+            // 0) Varian BUNDLED: asset rootfs+opencode dibundel di APK —
+            // pasang OFFLINE dari AssetManager, tanpa unduhan sama sekali.
+            // Flavour "bundled" mengisi android/app/src/bundled/assets/bundled
+            // (CI); flavour "lite" folder itu kosong → kode ini no-op.
+            // FIX M2: salinan rootfs dipetakan 0-50, opencode 50-100 —
+            // dulu dua salinan sama-sama 0-100 → bar mundur 100→0.
+            val assetRootfs = bundledAsset("rootfs.tar.gz")
+            val assetOpencode = bundledAsset("opencode")
+            if (assetRootfs != null && assetOpencode != null) {
+                val rootfsTar = File(rootfs.parentFile, "rootfs-download.tar.gz")
+                val opencodeTar = File(rootfs.parentFile, "opencode-download.tgz")
+                emitProgress("downloading", 0, "memasang dari aset bundled (offline)")
+                copyAssetWithProgress(assetRootfs.first, assetRootfs.second, rootfsTar, 0, 50, "rootfs")
+                copyAssetWithProgress(assetOpencode.first, assetOpencode.second, opencodeTar, 50, 50, "opencode biner")
+                result.successJson(installFromDownloads(rootfsTar, opencodeTar, expectedSha, version, rootfs))
+                return
+            }
+            if (assetRootfs != null || assetOpencode != null) {
+                assetRootfs?.first?.close(); assetOpencode?.first?.close()
+                throw IOException("aset bundled tidak lengkap (rootfs=${assetRootfs != null}, opencode=${assetOpencode != null})")
+            }
+
+            // 1) Unduh rootfs Debian + biner opencode (progress dibagi dua:
+            //    rootfs 0-45, opencode 50-100). Detail kini bawa ukuran nyata
+            //    (MB/KB + kecepatan) — syarat user: "semua infonya jelas".
             emitProgress("downloading", 0, "mengunduh rootfs $rootfsUrl")
             val rootfsTar = File(rootfs.parentFile, "rootfs-download.tar.gz")
-            downloadToFile(rootfsUrl, rootfsTar) { pct ->
+            downloadToFile(rootfsUrl, rootfsTar) { pct, downloaded, total, bps ->
                 // 0-45 untuk rootfs, sisanya untuk opencode.
-                emitProgress("downloading", pct / 2, "rootfs ${pct}%")
+                // pct -1 (tanpa Content-Length) → map ke 44 supaya bar
+                // Dart lama tetap maju pelan, bukan mundur ke 0.
+                val shownPct = if (pct < 0) 44 else pct / 2
+                emitDownloadProgress("downloading", shownPct, downloaded, total, bps, "rootfs")
             }
 
             emitProgress("downloading", 50, "mengunduh biner opencode $opencodeUrl")
             val opencodeTar = File(rootfs.parentFile, "opencode-download.tgz")
-            downloadToFile(opencodeUrl, opencodeTar) { pct ->
-                emitProgress("downloading", 50 + pct / 2, "opencode ${pct}%")
+            downloadToFile(opencodeUrl, opencodeTar) { pct, downloaded, total, bps ->
+                val shownPct = if (pct < 0) 99 else 50 + pct / 2
+                emitDownloadProgress("downloading", shownPct, downloaded, total, bps, "opencode biner")
             }
 
-            // 2) Verifikasi ukuran + SHA256 rootfs (hash env.lock; integritas
-            //    penuh sebelum ekstraksi — rootfs dari internet tidak dipercaya).
-            emitProgress("verifying", 0, "memverifikasi unduhan")
-            if (rootfsTar.length() == 0L || opencodeTar.length() == 0L) {
-                throw IOException("unduhan kosong (rootfs=${rootfsTar.length()}, opencode=${opencodeTar.length()})")
+            installFromDownloads(rootfsTar, opencodeTar, expectedSha, version, rootfs).also { reply ->
+                result.successJson(reply)
             }
-            if (expectedSha.isNotEmpty()) {
-                val actual = sha256Hex(rootfsTar)
-                if (!actual.equals(expectedSha, ignoreCase = true)) {
-                    rootfsTar.delete(); opencodeTar.delete()
-                    throw IOException("SHA256 rootfs tak cocok: $actual != $expectedSha")
-                }
-            }
-            emitProgress("verifying", 100, "unduhan valid${if (expectedSha.isNotEmpty()) " (SHA256 cocok)" else ""}")
-
-            // 3) Ekstrak rootfs tar.gz ke filesDir/rootfs.
-            emitProgress("extracting", 0, "mengekstrak rootfs tar.gz")
-            extractTarGz(rootfsTar, rootfs) { pct ->
-                emitProgress("extracting", pct, "ekstraksi rootfs ${pct}%")
-            }
-
-            // 4) Pasang biner opencode ke rootfs/bin/opencode.
-            emitProgress("installing", 0, "memasang biner opencode")
-            val binDir = File(rootfs, "bin")
-            if (!binDir.isDirectory && !binDir.mkdirs()) throw IOException("gagal membuat ${binDir.path}")
-            val opencode = File(binDir, "opencode")
-            extractSingleFileTar(opencodeTar, opencode)
-            if (!opencode.setExecutable(true, false)) Log.w(TAG, "chmod +x gagal untuk ${opencode.path}")
-
-            val versionFile = File(rootfs, "opencode.version")
-            versionFile.writeText(version)
-
-            rootfsTar.delete()
-            opencodeTar.delete()
-
-            emitProgress("installing", 100, "rootfs siap: ${dirSize(rootfs) / (1024 * 1024)} MB")
-            result.successJson(JSONObject()
-                .put("ok", true)
-                .put("stage", "installing")
-                .put("detail", "rootfs ${version} terpasang (${dirSize(rootfs) / (1024 * 1024)} MB)"))
         } catch (t: Throwable) {
             Log.e(TAG, "installRootfs gagal", t)
             // Kontrak {ok:false,error} (BRIDGE_CONTRACT.md) — Dart membaca
@@ -371,7 +455,168 @@ class RuntimePlugin(private val context: Context) {
         }
     }
 
-    private fun downloadToFile(url: String, target: File, onProgress: (Int) -> Unit) {
+    /**
+     * Tahap 2-4 yang dipakai BERSAMA jalur unduhan (lite) dan jalur
+     * bundled (asset di-salin lokal dulu): verifikasi SHA256 → ekstraksi
+     * tar.gz (counter byte nyata) → pasang biner opencode → bersih-bersih.
+     */
+    private fun installFromDownloads(
+        rootfsTar: File,
+        opencodeTar: File,
+        expectedSha: String,
+        version: String,
+        rootfs: File,
+    ): JSONObject {
+        // 2) Verifikasi ukuran + SHA256 rootfs (hash env.lock; integritas
+        //    penuh sebelum ekstraksi — rootfs dari internet tidak dipercaya).
+        emitProgress("verifying", 0, "memverifikasi unduhan (${formatBytes(rootfsTar.length())} rootfs + ${formatBytes(opencodeTar.length())} opencode)")
+        if (rootfsTar.length() == 0L || opencodeTar.length() == 0L) {
+            throw IOException("unduhan kosong (rootfs=${rootfsTar.length()}, opencode=${opencodeTar.length()})")
+        }
+        if (expectedSha.isNotEmpty()) {
+            val actual = sha256Hex(rootfsTar)
+            if (!actual.equals(expectedSha, ignoreCase = true)) {
+                rootfsTar.delete(); opencodeTar.delete()
+                throw IOException("SHA256 rootfs tak cocok: $actual != $expectedSha")
+            }
+        }
+        emitProgress("verifying", 100, "unduhan valid (${formatBytes(rootfsTar.length())} rootfs)${if (expectedSha.isNotEmpty()) " (SHA256 cocok)" else ""}")
+
+        // 3) Ekstrak rootfs tar.gz ke filesDir/rootfs. Counter byte
+        //    ter-ekstrak diambil NYATA dari stream tar (jumlah byte isi
+        //    entri yang sudah ditulis ke disk) — detail seperti
+        //    "ekstraksi rootfs: 45,2 MB terekstrak" (syarat user).
+        emitProgress("extracting", 0, "mengekstrak rootfs tar.gz (${formatBytes(rootfsTar.length())})")
+        extractTarGz(rootfsTar, rootfs) { pct, extractedBytes ->
+            emitProgress(
+                "extracting", pct,
+                "ekstraksi rootfs: ${formatBytes(extractedBytes)} terekstrak",
+                extractedBytes, null, null,
+            )
+        }
+
+        // 4) Pasang biner opencode ke rootfs/bin/opencode.
+        emitProgress("installing", 0, "memasang biner opencode (${formatBytes(opencodeTar.length())})")
+        val binDir = File(rootfs, "bin")
+        if (!binDir.isDirectory && !binDir.mkdirs()) throw IOException("gagal membuat ${binDir.path}")
+        val opencode = File(binDir, "opencode")
+        // FIX F2: jalur unduhan memakai tarball gzip (ekstraksi tar satu
+        // entri), TAPI asset bundled dari CI adalah BINER MENTAH hasil
+        // ekstraksi. Deteksi magic bytes 1f 8b (gzip): bila bukan gzip,
+        // salin langsung (biner sudah jadi) — jangan paksa ekstraksi tar.
+        if (isGzipFile(opencodeTar)) {
+            extractSingleFileTar(opencodeTar, opencode)
+        } else {
+            opencodeTar.copyTo(opencode, overwrite = true)
+        }
+        if (!opencode.setExecutable(true, false)) Log.w(TAG, "chmod +x gagal untuk ${opencode.path}")
+
+        val versionFile = File(rootfs, "opencode.version")
+        versionFile.writeText(version)
+
+        rootfsTar.delete()
+        opencodeTar.delete()
+
+        val finalSizeBytes = dirSize(rootfs)
+        emitProgress("installing", 100, "rootfs siap: ${formatBytes(finalSizeBytes)} (${finalSizeBytes} B)")
+        return JSONObject()
+            .put("ok", true)
+            .put("stage", "installing")
+            .put("detail", "rootfs ${version} terpasang (${formatBytes(finalSizeBytes)})")
+    }
+
+    /**
+     * Buka asset varian bundled sebagai stream (null bila tidak ada —
+     * flavour lite). Menggunakan assets.open() — BUKAN openFd — supaya
+     * tetap jalan walau aapt2 mengkompresi asset (openFd melempar
+     * FileNotFoundException untuk asset terkompresi; open() stream selalu
+     * bisa). Ukuran tidak diketahui lewat stream → progress pakai byte
+     * absolut ("terunduh 12,4 MB…") bila length tak tersedia.
+     */
+    private fun bundledAsset(name: String): Pair<java.io.InputStream, Long>? = try {
+        val fd = context.assets.openFd("bundled/$name")
+        try {
+            val len = fd.length
+            val input = fd.createInputStream()
+            // Jangan close fd dua kali — stream memegang fd.
+            input to len
+        } catch (_: Throwable) {
+            fd.close()
+            null
+        }
+    } catch (_: Throwable) {
+        // Asset terkompresi (openFd gagal) → fallback stream biasa;
+        // panjang tak diketahui (-1) → progress indeterminate.
+        try {
+            context.assets.open("bundled/$name") to -1L
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Salin stream asset bundled → file sementara, dengan progress byte
+     * nyata (meniru emitDownloadProgress tanpa jaringan). Throttle ~64KB.
+     * pctBase/pctSpan memetakan salinan rootfs ke 0-50 dan opencode ke
+     * 50-100 (FIX M2: dulu bar mundur 100→0 saat salinan kedua dimulai).
+     * total < 0 (stream tanpa panjang, asset terkompresi) → pct indeterminate
+     * tapi byte absolut tetap ditampilkan.
+     */
+    private fun copyAssetWithProgress(
+        input: java.io.InputStream,
+        total: Long,
+        target: File,
+        pctBase: Int,
+        pctSpan: Int,
+        label: String,
+    ) {
+        FileOutputStream(target).use { out ->
+            val buf = ByteArray(READ_CHUNK)
+            var downloaded = 0L
+            var lastEmitted = -1L
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                out.write(buf, 0, n)
+                downloaded += n
+                if (downloaded - lastEmitted >= PROGRESS_BYTE_STEP) {
+                    val pct = if (total > 0) pctBase + (downloaded * pctSpan / total).toInt() else pctBase
+                    val detail = if (total > 0) {
+                        "$label: ${formatBytes(downloaded)} / ${formatBytes(total)}"
+                    } else {
+                        "$label: ${formatBytes(downloaded)} (ukuran total tak diketahui)"
+                    }
+                    emitProgress("downloading", pct.coerceIn(0, 100), detail, downloaded, if (total > 0) total else null, null)
+                    lastEmitted = downloaded
+                }
+            }
+            input.close()
+        }
+    }
+
+    /**
+     * Unduh file lewat HttpURLConnection dengan kemajuan granular.
+     *
+     * Callback sekarang membawa angka mentah — syarat user: "semua infonya
+     * jelas, ukuran berapa MB/KB": UI bisa menampilkan bytes, total
+     * (Content-Length), dan kecepatan, bukan persen buta.
+     *
+     * @param onProgress dipanggil dengan:
+     *   - pct        : 0-100 bila total diketahui; -1 (indeterminate) bila
+     *                 server tidak mengirim Content-Length.
+     *   - downloaded : bytes yang sudah diterima (selalu dilaporkan).
+     *   - total      : bytes total dari Content-Length, atau -1.
+     *   - bps        : kecepatan rolling bytes/detik (window 1 dtk, EMA
+     *                 untuk menghaluskan lonjakan chunk).
+     *
+     * Emit dibatasi tiap ~1% ATAU ~64 KB (mana lebih dulu) supaya channel
+     * tidak kebanjiran event kecil (progress sink Flutter berulir tiap event).
+     */
+    private fun downloadToFile(
+        url: String,
+        target: File,
+        onProgress: (pct: Int, downloadedBytes: Long, totalBytes: Long, bps: Long) -> Unit,
+    ) {
         val connection = newConnection(url)
         connection.connectTimeout = HTTP_TIMEOUT_MS
         connection.readTimeout = 60_000
@@ -387,44 +632,95 @@ class RuntimePlugin(private val context: Context) {
                 FileOutputStream(target).use { out ->
                     val buf = ByteArray(BUFFER_SIZE)
                     var downloaded = 0L
-                    var lastPct = -1
+                    var lastPct = -1        // persen terakhir yang dipancarkan
+                    var lastByteMark = 0L   // byte counter pada panci terakhir
+                    var winStart = System.nanoTime()
+                    var winBytes = 0L      // bytes dalam jendela kecepatan 1 dtk
+                    var bps = 0L            // EMA kecepatan halus
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
                         out.write(buf, 0, n)
                         downloaded += n
-                        if (total > 0) {
-                            val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
-                            if (pct != lastPct) {
-                                lastPct = pct
-                                onProgress(pct)
-                            }
-                        } else if (downloaded % (5 * 1024 * 1024) < READ_CHUNK) {
-                            // server tanpa content-length: progress per ~5MB
-                            onProgress(minOf(90, (downloaded / (50 * 1024 * 1024)).toInt() * 10))
+                        winBytes += n
+                        // Jendela kecepatan 1 detik: hitung bps, lalu reset.
+                        val now = System.nanoTime()
+                        val elapsedSec = (now - winStart) / 1_000_000_000.0
+                        if (elapsedSec >= 1.0) {
+                            val instBps = (winBytes / elapsedSec).toLong()
+                            // EMA alfa 0.4: responsif tapi tidak loncat-liat.
+                            bps = if (bps == 0L) instBps else (0.6 * bps + 0.4 * instBps).toLong()
+                            winBytes = 0L
+                            winStart = now
+                        }
+                        val pct = if (total > 0) {
+                            (downloaded * 100 / total).toInt().coerceIn(0, 100)
+                        } else {
+                            -1 // indeterminate: tanpa Content-Length
+                        }
+                        // Throttle: panci hanya bila persen berubah (≈1%) ATAU
+                        // sudah maju ≥64 KB sejak panci terakhir (unduhan
+                        // besar dengan persen tetap tetap terlihat hidup).
+                        val pctChanged = pct != lastPct
+                        val byteMarkReached = downloaded - lastByteMark >= PROGRESS_BYTE_STEP
+                        if (pctChanged || byteMarkReached) {
+                            lastPct = pct
+                            lastByteMark = downloaded
+                            onProgress(pct, downloaded, total, bps)
                         }
                     }
+                    // Laporan akhir: selalu kirim supaya UI mendapat total final.
+                    onProgress(if (total > 0) 100 else -1, downloaded, total, bps)
                 }
             }
-            onProgress(100)
         } finally {
             connection.disconnect()
         }
     }
 
-    /** Ekstraksi tar.gz dengan GZIPInputStream + parser tar manual (stdlib + java.util.zip). */
-    private fun extractTarGz(tarFile: File, destDir: File, onProgress: (Int) -> Unit) {
+    /**
+     * Ekstraksi tar.gz dengan GZIPInputStream + parser tar manual (stdlib + java.util.zip).
+     *
+     * Callback kemajuan membawa byte NYATA yang sudah ditulis ke disk
+     * (akumulasi ukuran isi entri tar), bukan persen buta — dipakai detail
+     * "ekstraksi rootfs: 45,2 MB terekstrak".
+     */
+    private fun extractTarGz(
+        tarFile: File,
+        destDir: File,
+        onProgress: (pct: Int, extractedBytes: Long) -> Unit,
+    ) {
         val total = tarFile.length().toDouble()
         java.util.zip.GZIPInputStream(tarFile.inputStream(), BUFFER_SIZE).use { gz ->
             extractTar(gz, destDir, total, onProgress)
         }
     }
 
-    /** Parser tar stream sederhana (ustar/GNU): header 512 byte + data + padding 512. */
-    private fun extractTar(gz: java.io.InputStream, destDir: File, total: Double,
-                            onProgress: (Int) -> Unit) {
+    /**
+     * Parser tar stream (ustar/GNU): header 512 byte + data + padding 512.
+     *
+     * FIX parser (bug lama terkonfirmasi lewat tarball rilis asli
+     * debian13-arm64-apt.tar.gz: 4210 entri file bertypeflag ASCII '0'
+     * == 48, 468 direktori '5' == 53):
+     * 1. File biasa kini mencakup typeflag '0' (48), NUL (0), DAN '7'
+     *    (kontinu, dipakai beberapa tar). Kondisi lama hanya 50 ('2'!) dan
+     *    0 — '50' malah symlink; file '0' ter-skip → rootfs nyaris
+     *    kosong (hanya direktori) TANPA error (kegagalan senyap).
+     * 2. Padding 512-byte setelah data dipindai eksplisit — dulu header
+     *    berikut terbaca dari tengah padding bila size bukan kelipatan
+     *    512 → entri berikutnya hilang berantai.
+     * 3. Direktori ('5') tidak punya payload — skip data 0 byte aman.
+     * extractedBytes counter byte isi entri yang benar-benar ditulis ke disk.
+     */
+    private fun extractTar(
+        gz: java.io.InputStream,
+        destDir: File,
+        total: Double,
+        onProgress: (pct: Int, extractedBytes: Long) -> Unit,
+    ) {
         val header = ByteArray(512)
         var bytesRead: Long = 0
+        var extractedBytes: Long = 0 // byte isi entri terekstrak (tanpa header/padding)
         while (true) {
             val n = readFully(gz, header)
             if (n < 512) break // EOF
@@ -440,6 +736,7 @@ class RuntimePlugin(private val context: Context) {
                 // 'L' GNU longname: blok berikut berisi nama panjang
                 val nameBlock = ByteArray(size.toInt())
                 readFully(gz, nameBlock)
+                skipFully(gz, pad512(size) - size) // padding blok nama
                 bytesRead += pad512(size)
                 name = trimZero(nameBlock)
                 // baca header berikutnya (entri asli)
@@ -451,28 +748,42 @@ class RuntimePlugin(private val context: Context) {
                 val prefix2 = trimString(header, 345, 155)
                 val fsize = if (size2.isEmpty()) 0L else parseOctalSafe(size2)
                 val finalName = if (prefix2.isNotEmpty()) "$prefix2/$name" else name
-                if (finalName.isNotEmpty()) extractEntry(gz, File(destDir, sanitize(finalName)), fsize, type2)
+                if (finalName.isNotEmpty()) {
+                    extractEntry(gz, File(destDir, sanitize(finalName)), fsize, type2)
+                    // padding hanya untuk file biasa — tipe lain sudah di-skip
+                    // penuh (data+padding) di dalam extractEntry.
+                    if (type2.isRegularFileFlag()) skipFully(gz, pad512(fsize) - fsize)
+                }
                 bytesRead += pad512(fsize)
+                if (type2.isRegularFileFlag()) extractedBytes += fsize
             } else {
                 val finalName = if (prefix.isNotEmpty()) "$prefix/$name" else name
                 if (finalName.isNotEmpty()) {
                     extractEntry(gz, File(destDir, sanitize(finalName)), size, typeFlag)
+                    // FIX: padding data dipindai eksplisit — dulu header berikut
+                    // terbaca dari tengah padding bila size % 512 != 0.
+                    // Tipe non-file sudah di-skip penuh di dalam extractEntry.
+                    if (typeFlag.isRegularFileFlag()) skipFully(gz, pad512(size) - size)
                 } else {
                     skipFully(gz, pad512(size))
                 }
                 bytesRead += pad512(size)
+                if (typeFlag.isRegularFileFlag()) extractedBytes += size
             }
-            if (total > 0) onProgress(((bytesRead * 100 / total).toInt()).coerceIn(0, 99))
+            if (total > 0) onProgress(((bytesRead * 100 / total).toInt()).coerceIn(0, 99), extractedBytes)
         }
-        onProgress(100)
+        onProgress(100, extractedBytes)
     }
+
+    /** File biasa di tar modern: '0' (48) / NUL (0) / '7' kontinu. */
+    private fun Int.isRegularFileFlag(): Boolean = this == 48 || this == 0 || this == 7
 
     private fun extractEntry(gz: java.io.InputStream, outFile: File, size: Long, typeFlag: Int) {
         if (typeFlag == 53) { // '5' directory
             outFile.mkdirs()
             return
         }
-        if (typeFlag == 50 || typeFlag == 0) { // '0'/'\0' file biasa
+        if (typeFlag.isRegularFileFlag()) { // '0'/NUL/'7' file biasa
             outFile.parentFile?.mkdirs()
             FileOutputStream(outFile).use { out ->
                 var remaining = size
@@ -487,11 +798,17 @@ class RuntimePlugin(private val context: Context) {
             }
             return
         }
-        // symlink ('2'), hardlink, fifo, dsb: skip data
+        // symlink ('2'), hardlink ('1'), fifo, dsb: skip data
         skipFully(gz, pad512(size))
     }
 
     private fun pad512(size: Long): Long = if (size == 0L) 0L else ((size + 511) / 512) * 512
+
+    /** Deteksi magic bytes gzip (1f 8b) — membedakan tarball gzip vs biner mentah. */
+    private fun isGzipFile(file: File): Boolean = file.inputStream().use { input ->
+        val magic = ByteArray(2)
+        input.read(magic) == 2 && magic[0].toInt() == 0x1f && magic[1].toInt() == 0x8b
+    }
 
     /** SHA256 file sebagai hex — dipakai verifikasi rootfs unduhan. */
     private fun sha256Hex(file: File): String {
@@ -1007,10 +1324,15 @@ class RuntimePlugin(private val context: Context) {
                 c.outputStream.use { it.write(bodyStr.toByteArray(Charsets.UTF_8)) }
             }
             val status = try { c.responseCode } catch (t: Throwable) { throw t }
+            // Content-Length respons (untuk UI chat menampilkan ukuran
+            // respons; -1 bila header tidak ada — mis. chunked/streaming).
+            // Dibaca SETELAH responseCode supaya header sudah terisi.
+            val contentLength = try { c.contentLengthLong } catch (_: Throwable) { -1L }
             val responseBody = readBody(c)
             c.disconnect()
             result.successJson(JSONObject()
                 .put("status", status)
+                .put("contentLength", contentLength)
                 .put("body", responseBody))
         } catch (t: Throwable) {
             Log.e(TAG, "httpProxy gagal", t)

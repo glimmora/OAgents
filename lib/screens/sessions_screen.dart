@@ -20,6 +20,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
   bool _loading = false;
   List<SessionSummary> _sessions = const [];
   String? _error;
+  DateTime _lastRefresh = DateTime.now();
 
   @override
   void initState() {
@@ -44,7 +45,10 @@ class _SessionsScreenState extends State<SessionsScreen> {
         _error = message;
     }
     if (!mounted) return;
-    setState(() => _loading = false);
+    setState(() {
+      _loading = false;
+      _lastRefresh = DateTime.now();
+    });
   }
 
   Future<void> _open(String id, String title) async {
@@ -59,12 +63,16 @@ class _SessionsScreenState extends State<SessionsScreen> {
   @override
   Widget build(BuildContext context) {
     final controller = context.watch<ChatController>();
+    // Baris kecil waktu refresh terakhir — pengguna tahu data segar
+    // sampai kapan (relatif, Indonesia) tanpa menebak.
+    final refreshedAgo = _relativeTime(_lastRefresh);
     return Scaffold(
       appBar: AppBar(
         title: const Text('Sesi'),
         actions: [
           IconButton(
             onPressed: _loading ? null : _refresh,
+            tooltip: 'Segarkan daftar sesi',
             icon: const Icon(Icons.refresh),
           ),
         ],
@@ -77,8 +85,10 @@ class _SessionsScreenState extends State<SessionsScreen> {
               title: controller.sessionId == null
                   ? 'Sesi aktif: belum ada'
                   : 'Sesi aktif: ${controller.sessionId}',
-              detail: 'Tap salah satu sesi untuk membukanya dan memuat '
-                  'pesannya; tab Chat otomatis melanjutkan percakapan.',
+              info:
+                  'Diperbarui $refreshedAgo · ${_sessions.length.toString()} sesi',
+              detail: 'Tarik ke bawah atau tekan ikon segarkan untuk memuat '
+                  'ulang daftar; tap salah satu sesi untuk membukanya.',
               icon: 'session',
               compact: true,
             ),
@@ -114,6 +124,20 @@ class _SessionsScreenState extends State<SessionsScreen> {
       ),
     );
   }
+
+  /// Waktu relatif Indonesia ("baru saja", "3 mnt lalu", "2 jam lalu").
+  static String _relativeTime(DateTime t) {
+    final diff = DateTime.now().difference(t);
+    final secs = diff.inSeconds;
+    if (secs < 10) return 'baru saja';
+    if (secs < 60) return '$secs dtk lalu';
+    final mins = diff.inMinutes;
+    if (mins < 60) return '$mins mnt lalu';
+    final hours = diff.inHours;
+    if (hours < 24) return '$hours jam lalu';
+    final days = diff.inDays;
+    return '$days hari lalu';
+  }
 }
 
 class _SessionTile extends StatelessWidget {
@@ -126,6 +150,21 @@ class _SessionTile extends StatelessWidget {
   final SessionSummary session;
   final bool active;
   final VoidCallback onTap;
+
+  /// Waktu relatif Indonesia dari updatedAt sesi ("3 mnt lalu").
+  static String _relativeTime(DateTime? t) {
+    if (t == null) return '—';
+    final diff = DateTime.now().difference(t);
+    if (diff.isNegative) return 'baru saja';
+    final secs = diff.inSeconds;
+    if (secs < 60) return 'baru saja';
+    final mins = diff.inMinutes;
+    if (mins < 60) return '$mins mnt lalu';
+    final hours = diff.inHours;
+    if (hours < 24) return '$hours jam lalu';
+    final days = diff.inDays;
+    return '$days hari lalu';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -156,7 +195,8 @@ class _SessionTile extends StatelessWidget {
             style: const TextStyle(fontWeight: FontWeight.w500),
           ),
           subtitle: Text(
-            '${session.id} • ${session.updatedLabel}',
+            'Diperbarui ${_relativeTime(session.updatedAt)} · '
+            'ID ${session.id}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(

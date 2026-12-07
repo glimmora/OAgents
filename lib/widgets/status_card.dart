@@ -8,6 +8,7 @@ class StatusCard extends StatelessWidget {
     super.key,
     required this.title,
     this.detail,
+    this.info,
     this.icon,
     this.progress,
     this.tone = StatusTone.info,
@@ -20,6 +21,13 @@ class StatusCard extends StatelessWidget {
 
   final String title;
   final String? detail;
+
+  /// Baris info sekunder SEMANTIK (ukuran/kecepatan/uptime) — dicetak
+  /// lebih menonjol dari [detail] (ukuran 13/12, warna penuh) supaya
+  /// angka penting seperti "12,4 MB / 73,2 MB (1,8 MB/s)" selalu jelas
+  /// terbaca, bukan tenggelam di kalimat panjang. Kosong/null → baris
+  /// tidak dirender (pemanggil memutuskan fallback, mis. "—").
+  final String? info;
 
   /// Simbol singkat (`ok`, `warn`, `run`, `info`) → ikon Material.
   final String? icon;
@@ -107,6 +115,34 @@ class StatusCard extends StatelessWidget {
                     trailing!,
                 ],
               ),
+              // Baris info sekunder (angka penting: MB, kecepatan, uptime) —
+              // selalu dengan ikon data agar mudah dibedakan dari kalimat
+              // detail; dirender hanya bila tidak kosong.
+              if (info != null && info!.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.straighten_outlined,
+                      size: 14,
+                      color: color.withOpacity(0.8),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        info!,
+                        style: TextStyle(
+                          color: color,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          fontSize: compact ? 12 : 13,
+                          height: 1.3,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               if (detail != null && detail!.isNotEmpty) ...[
                 const SizedBox(height: 6),
                 Text(

@@ -1,8 +1,11 @@
 # Rilis OAgents — pemicu push tag v*.
-# Verifikasi versi tag == pubspec, build APK rilis (arm64-v8a saja) + AAB,
-# verifikasi tanda tangan (apksigner bila ada; fallback keytool+jarsigner),
-# lalu buat GitHub Release dengan changelog + sha256sum.
-# Semua komentar dalam bahasa Indonesia.
+# Verifikasi versi tag == pubspec, build DUA varian APK rilis (arm64-v8a):
+#   1. lite    : APK kecil, rootfs+opencode diunduh runtime (perilaku lama).
+#   2. bundled : rootfs tarball + biner opencode dibundel sebagai asset APK
+#                (install offline; APK ~150-200MB).
+# Plus AAB (lite saja), verifikasi tanda tangan (apksigner bila ada;
+# fallback keytool+jarsigner), lalu buat GitHub Release dengan changelog +
+# sha256sum. Semua komentar dalam bahasa Indonesia.
 
 name: Release
 
@@ -22,12 +25,25 @@ concurrency:
 
 env:
   FLUTTER_VERSION: '3.24.5'
+  # URL & hash HARDCODED sama dengan env/env.lock dan RuntimePlugin.kt
+  # (DEFAULT_ROOTFS_URL/DEFAULT_ROOTFS_SHA256/DEFAULT_OPENCODE_URL).
+  # Jika env.lock diperbarui, update baris ini juga.
+  ROOTFS_URL: 'https://github.com/glimmora/OAgents/releases/download/v0.1.1/debian13-arm64-apt.tar.gz'
+  ROOTFS_SHA256: '99375072a03ae3ffc5c63d734e641e81431cfafd8ef8e990c3d9797cfdf41cc4'
+  OPENCODE_URL: 'https://github.com/anomalyco/opencode/releases/download/v2.4.1/opencode-linux-arm64.tar.gz'
+  OPENCODE_VERSION: '2.4.1'
 
 jobs:
   release:
-    name: release (APK + AAB signed)
+    name: release (${{ matrix.flavor }} APK arm64)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # lite  : APK kecil tanpa asset rootfs (unduh saat pertama kali).
+        # bundled: asset rootfs+opencode di dalam APK (install offline).
+        flavor: [lite, bundled]
     steps:
       - name: Checkout (full history untuk changelog)
         uses: actions/checkout@v4
@@ -86,26 +102,85 @@ jobs:
       - name: Pub get
         run: flutter pub get
 
-      # ---- Build: APK per-ABI + AAB --------------------------------------
-      # Bukti run gagal v0.1.2 (47624387084): "Gradle build failed to
-      # produce an .apk file" — tanpa --target-platform, flutter tool
-      # membangun 3 ABI default & mencari 3 APK, tapi gradle splits
-      # arm64-only hanya menghasilkan app-arm64-v8a-release.apk → tool
-      # tak menemukan APK ABI lain. OAgents memang arm64-only (proot) —
-      # bangun hanya arm64.
-      - name: Build APK rilis (arm64-v8a)
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: flutter build apk --release --split-per-abi --target-platform android-arm64
+      # ---- Siapkan aset varian bundled (hanya matrix.flavor == bundled) --
+      # Unduh rootfs + opencode dari URL yang sama dengan yang dipakai
+      # RuntimePlugin (env.lock), verifikasi sha256 rootfs, ekstrak biner
+      # opencode dari tarball, lalu taruh semuanya di source set flavor:
+      # android/app/src/bundled/assets/bundled/ (filesystem runner —
+      # TIDAK di-commit; .gitignore sudah menutup *.tar.gz).
+      - name: Siapkan aset rootfs+opencode (varian bundled)
+        if: matrix.flavor == 'bundled'
+        run: |
+          set -euo pipefail
+          ASSET_DIR="android/app/src/bundled/assets/bundled"
+          mkdir -p "${ASSET_DIR}" /tmp/oagents-dl
+          cd /tmp/oagents-dl
+          echo "Unduh rootfs: ${ROOTFS_URL}"
+          curl -fL --retry 3 -o rootfs.tar.gz "${ROOTFS_URL}"
+          echo "Unduh opencode: ${OPENCODE_URL}"
+          curl -fL --retry 3 -o opencode.tar.gz "${OPENCODE_URL}"
+          # Verifikasi SHA256 rootfs (hash env.lock — integritas sebelum bundel).
+          echo "${ROOTFS_SHA256}  rootfs.tar.gz" | sha256sum -c -
+          # Ekstrak biner opencode (entri reguler pertama di dalam tar).
+          # Opencode di-repack tar lokal agar bisa diekstrak aman.
+          tar -xzf opencode.tar.gz
+          OPENCODE_BIN="$(find . -mindepth 1 -maxdepth 1 -type f ! -name '*.tar.gz' | head -n1)"
+          if [ -z "${OPENCODE_BIN}" ]; then
+            # Tarball mungkin berisi subdirektori — cari executable terbesar.
+            OPENCODE_BIN="$(find . -type f -newer opencode.tar.gz -printf '%s %p\n' | sort -rn | head -n1 | cut -d' ' -f2-)"
+          fi
+          echo "Biner opencode: ${OPENCODE_BIN}"
+          cp "${OPENCODE_BIN}" "${GITHUB_WORKSPACE}/${ASSET_DIR}/opencode"
+          cp rootfs.tar.gz "${GITHUB_WORKSPACE}/${ASSET_DIR}/rootfs.tar.gz"
+          echo -n "${OPENCODE_VERSION}" > "${GITHUB_WORKSPACE}/${ASSET_DIR}/opencode.version"
+          echo -n "${ROOTFS_SHA256}" > "${GITHUB_WORKSPACE}/${ASSET_DIR}/rootfs.sha256"
+          cd "${GITHUB_WORKSPACE}"
+          ls -la "${ASSET_DIR}"
+          # Sanity: aset harus tidak kosong (rootfs ~73MB, opencode ~100MB+).
+          MIN_BYTES=$((20 * 1024 * 1024))
+          ROOTFS_SIZE=$(stat -c%s "${ASSET_DIR}/rootfs.tar.gz")
+          OPENCODE_SIZE=$(stat -c%s "${ASSET_DIR}/opencode")
+          if [ "${ROOTFS_SIZE}" -lt "${MIN_BYTES}" ] || [ "${OPENCODE_SIZE}" -lt "${MIN_BYTES}" ]; then
+            echo "::error::Aset bundled mencurigakan (rootfs=${ROOTFS_SIZE}B, opencode=${OPENCODE_SIZE}B) — unduhan gagal?"
+            exit 1
+          fi
+          # Ukuran tidak masuk git: folder ini hanya hidup di runner.
+          git status --short android/app/src/bundled || true
 
-      - name: Build AAB
+      # ---- Build: APK per-ABI (flavor: lite | bundled) -------------------
+      # Bukti run gagal v0.1.2 (47624387084): tanpa --target-platform,
+      # flutter tool membangun 3 ABI default & mencari 3 APK, tapi gradle
+      # splits arm64-only hanya menghasilkan app-<flavor>-arm64-v8a-*.apk.
+      # Setelah productFlavors ada, --flavor WAJIB (task assembleRelease
+      # polos tidak ada lagi). Output: app-<flavor>-arm64-v8a-release.apk.
+      - name: Build APK rilis (arm64-v8a, flavor ${{ matrix.flavor }})
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: flutter build appbundle --target-platform android-arm64
+        run: flutter build apk --release --flavor ${{ matrix.flavor }} --split-per-abi --target-platform android-arm64
+
+      # ---- AAB hanya varian lite (Play Store; rootfs via unduhan) --------
+      - name: Build AAB (lite)
+        if: matrix.flavor == 'lite'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: flutter build appbundle --flavor lite --target-platform android-arm64
+
+      # ---- Rename APK ke nama publik --------------------------------------
+      # app-<flavor>-arm64-v8a-release.apk → OAgents-vX.Y.Z-<flavor>-arm64.apk
+      - name: Rename APK (OAgents-vX.Y.Z-<flavor>-arm64.apk)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          SRC="build/app/outputs/flutter-apk/app-${{ matrix.flavor }}-arm64-v8a-release.apk"
+          DST="build/app/outputs/flutter-apk/OAgents-v${VERSION}-${{ matrix.flavor }}-arm64.apk"
+          if [ ! -f "${SRC}" ]; then
+            echo "::error::APK tidak ditemukan: ${SRC}"; ls -la build/app/outputs/flutter-apk || true; exit 1
+          fi
+          mv "${SRC}" "${DST}"
+          ls -la build/app/outputs/flutter-apk
 
       # ---- Verifikasi tanda tangan APK ------------------------------------
       - name: Verifikasi APK (apksigner bila ada; fallback jarsigner)
@@ -128,7 +203,27 @@ jobs:
             fi
           done
 
+      # ---- Upload artefak untuk debugging ---------------------------------
+      - name: Upload artefak APK (debugging)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-apk-${{ matrix.flavor }}
+          path: build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload artefak AAB (debugging, lite)
+        if: matrix.flavor == 'lite'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-aab-lite
+          path: build/app/outputs/bundle/liteRelease/*.aab
+          if-no-files-found: error
+          retention-days: 7
+
       # ---- Changelog sejak tag sebelumnya ---------------------------------
+      # Disiapkan kedua varian (matriks) — file yang sama; hanya dipakai
+      # oleh job publish di bawah.
       - name: Susun changelog + sha256sum
         run: |
           PREV_TAG="$(git tag --sort=-v:refname | grep -E '^v' | sed -n 2p)"
@@ -149,13 +244,79 @@ jobs:
             echo
             echo '```'
             ( cd build/app/outputs/flutter-apk && sha256sum *.apk ) || true
-            ( cd build/app/outputs/bundle/release && sha256sum *.aab ) || true
+            ( cd build/app/outputs/bundle/liteRelease && sha256sum *.aab ) || true
             echo '```'
           } > release_notes.md
           cat release_notes.md
 
+      # ---- Kumpulkan APK ke lokasi tunggal untuk job publish --------------
+      # FIX F3: staging RATA (satu direktori) — upload-artifact v4 memakai
+      # least-common-ancestor; tanpa ini APK duduk nested build/app/outputs/
+      # flutter-apk/ di dist → glob publish tidak match → Release tanpa APK
+      # (kegagalan senyap). Semua file dicopy ke staging/ lalu direktori itu
+      # yang di-upload → struktur datar di dist.
+      - name: Staging APK untuk job publish (dir rata)
+        run: |
+          mkdir -p staging
+          cp build/app/outputs/flutter-apk/OAgents-v*-arm64.apk staging/ || { echo "::error::APK tidak ada"; exit 1; }
+          cp release_notes.md staging/ || true
+      - name: Upload staging APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-apk-${{ matrix.flavor }}
+          path: staging
+          if-no-files-found: error
+
+      # ---- Staging AAB (lite) ----------------------------------------------
+      - name: Staging AAB untuk job publish (lite)
+        if: matrix.flavor == 'lite'
+        run: |
+          mkdir -p staging-aab
+          cp build/app/outputs/bundle/liteRelease/*.aab staging-aab/ || { echo "::error::AAB tidak ada"; exit 1; }
+      - name: Upload staging AAB
+        if: matrix.flavor == 'lite'
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-aab-lite
+          path: staging-aab
+          if-no-files-found: error
+
+  # ---- Publish: satu job tunggal membuat GitHub Release -------------------
+  # Matriks build jalan paralel; publish menunggu keduanya supaya kedua APK
+  # (lite + bundled) masuk Release yang sama (satu tag).
+  publish:
+    name: publish (GitHub Release)
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Unduh semua APK terkumpul
+        uses: actions/download-artifact@v4
+        with:
+          pattern: staged-apk-*
+          path: dist
+          merge-multiple: true
+
+      - name: Unduh AAB (lite)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: staged-aab-lite
+          path: dist
+          merge-multiple: true
+
+      # Notes disusun di salah satu job matriks (file sama, merge-multiple
+      # menimpa dengan konten identik).
+      - name: Ringkas notes
+        run: |
+          ls -la dist
+          # Ambil notes pertama yang ditemukan (kedua matriks menghasilkan file sama).
+          NOTES=$(find dist -name release_notes.md | head -n1)
+          if [ -z "${NOTES}" ]; then echo "::error::release_notes.md tidak ada"; exit 1; fi
+          cp "${NOTES}" ./release_notes.md
+          cat release_notes.md
+
       # ---- GitHub Release -------------------------------------------------
-      - name: Buat GitHub Release (APK per-ABI + AAB + notes)
+      - name: Buat GitHub Release (APK lite+bundled + AAB + notes)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
@@ -164,9 +325,8 @@ jobs:
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
-            build/app/outputs/flutter-apk/app-*-release.apk
-            build/app/outputs/bundle/release/app-release.aab
-          # Catatan: split-per-abi kini hanya arm64-v8a (gradle splits) —
-          # glob di atas tetap menemukan app-arm64-v8a-release.apk saja.
+            dist/OAgents-v*-lite-arm64.apk
+            dist/OAgents-v*-bundled-arm64.apk
+            dist/*.aab
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

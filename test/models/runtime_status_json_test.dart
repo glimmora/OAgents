@@ -49,6 +49,36 @@ void main() {
       expect(s.version, '2');
       expect(s.sizeMB, 80);
     });
+
+    test('sizeBytes baru terbaca; sizeMB lama tetap terisi', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': true,
+        'version': '2.4.1',
+        'sizeMB': 73.2,
+        'sizeBytes': 73000000,
+        'ok': true,
+      });
+      expect(s.sizeBytes, 73000000);
+      expect(s.sizeMB, 73.2);
+    });
+
+    test('sizeBytes hilang (Kotlin lama) → null, bukan 0', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': true,
+        'version': '2.4.1',
+        'sizeMB': 73.2,
+        'ok': true,
+      });
+      expect(s.sizeBytes, isNull);
+      expect(s.sizeMB, 73.2);
+    });
+
+    test('sizeBytes bertipe teks "73000000" tetap terparse', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'sizeBytes': '73000000',
+      });
+      expect(s.sizeBytes, 73000000);
+    });
   });
 
   group('RootfsStatus — jalur string-JSON (kontrak toleran)', () {
@@ -203,6 +233,124 @@ void main() {
     test('pct bertipe teks "45" tetap terparse', () {
       final e = ProgressEvent.fromJson(<String, dynamic>{'pct': '45'});
       expect(e.pct, 45);
+    });
+
+    test('field byte baru terbaca: downloaded/total/bps', () {
+      final e = ProgressEvent.fromJson(<String, dynamic>{
+        'stage': 'downloading',
+        'pct': 17,
+        'detail': 'rootfs 12,4 MB / 73,2 MB (1,8 MB/s)',
+        'downloaded': 13000000,
+        'total': 73000000,
+        'bps': 1800000,
+      });
+      expect(e.downloaded, 13000000);
+      expect(e.total, 73000000);
+      expect(e.bps, 1800000);
+      expect(e.detail, 'rootfs 12,4 MB / 73,2 MB (1,8 MB/s)');
+    });
+
+    test('field byte hilang (event lama) → null aman, getter null', () {
+      final e = ProgressEvent.fromJson(<String, dynamic>{
+        'stage': 'extracting',
+        'pct': 55,
+        'detail': 'ekstraksi rootfs 55%',
+      });
+      expect(e.downloaded, isNull);
+      expect(e.total, isNull);
+      expect(e.bps, isNull);
+      expect(e.downloadedText, isNull);
+      expect(e.totalText, isNull);
+      expect(e.speedText, isNull);
+    });
+
+    test('map kosong event → semua field byte null aman', () {
+      final e = ProgressEvent.fromJson(const <String, dynamic>{});
+      expect(e.downloaded, isNull);
+      expect(e.total, isNull);
+      expect(e.bps, isNull);
+      expect(e.downloadedText, isNull);
+      expect(e.totalText, isNull);
+      expect(e.speedText, isNull);
+    });
+
+    test('nilai teks longgar byte terparse ("13000000" → 13000000)', () {
+      final e = ProgressEvent.fromJson(<String, dynamic>{
+        'downloaded': '13000000',
+        'total': 73000000.0,
+        'bps': '1800000',
+      });
+      expect(e.downloaded, 13000000);
+      expect(e.total, 73000000);
+      expect(e.bps, 1800000);
+    });
+
+    test('getter teks terformat Indonesia: 12,4 MB / total / 1,8 MB/s', () {
+      final e = ProgressEvent.fromJson(<String, dynamic>{
+        'stage': 'downloading',
+        'pct': 17,
+        'detail': 'rootfs 12,4 MB / 73,2 MB (1,8 MB/s)',
+        'downloaded': 13000000,
+        'total': 73000000,
+        'bps': 1800000,
+      });
+      // downloaded/total: basis 1024 (ukuran berkas) → 12,4 MB / 69,6 MB;
+      // bps: basis 1000 (kecepatan jaringan) → 1,8 MB/s.
+      expect(e.downloadedText, '12,4 MB');
+      expect(e.totalText, '69,6 MB');
+      expect(e.speedText, '1,8 MB/s');
+    });
+
+    test('total 73000000 juga bisa tampil "73,0 MB" via formatBytes decimal',
+        () {
+      // Ingin UI bisa mereproduksi teks Kotlin '73,2 MB' dari bytes mentah
+      // dengan konvensi desimal bila perlu — helper top-level mendukungnya.
+      expect(formatBytes(73000000, decimal: true), '73,0 MB');
+    });
+
+    test('rawStage tetap dipertahankan bersama field byte baru', () {
+      final e = ProgressEvent.fromJson(<String, dynamic>{
+        'stage': 'patching',
+        'pct': 30,
+        'detail': 'menambal',
+        'downloaded': 500,
+        'total': 1000,
+      });
+      expect(e.rawStage, 'patching');
+      expect(e.stage, RuntimeStage.idle);
+      expect(e.displayLabel, 'patching');
+      expect(e.downloadedText, '500 B');
+    });
+  });
+
+  group('formatBytes — util top-level (dipakai UI juga)', () {
+    test('13000000 → "12,4 MB" (1 kB = 1024 B, koma desimal)', () {
+      expect(formatBytes(13000000), '12,4 MB');
+    });
+
+    test('73000000 → "69,6 MB" (basis 1024); 1800000 → "1,7 MB" (basis 1024)',
+        () {
+      // Ukuran berkas pakai basis 1024 sesuai kontrak formatBytes.
+      expect(formatBytes(73000000), '69,6 MB');
+      expect(formatBytes(1800000), '1,7 MB');
+    });
+
+    test('null dan negatif → null; 0 → "0 B"; kecil → "500 B"', () {
+      expect(formatBytes(null), isNull);
+      expect(formatBytes(-1), isNull);
+      expect(formatBytes(0), '0 B');
+      expect(formatBytes(500), '500 B');
+    });
+
+    test('ambang satuan kB/MB/GB benar (basis 1024)', () {
+      expect(formatBytes(1023), '1023 B');
+      expect(formatBytes(1024), '1,0 kB');
+      expect(formatBytes(1024 * 1024), '1,0 MB');
+      expect(formatBytes(3 * 1024 * 1024 * 1024), '3,0 GB');
+    });
+
+    test('nilai besar (≥100) tanpa desimal: 130 MB → "130 MB"', () {
+      expect(formatBytes(130 * 1024 * 1024), '130 MB');
     });
   });
 

@@ -31,6 +31,7 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
   String _busyLabel = '';
   int _pct = 0;
   String _detail = '';
+  ProgressEvent? _ev;
   bool _busy = false;
   String? _error;
   Timer? _poll;
@@ -105,15 +106,19 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     try {
       final stream = _bridge.installRootfs();
       await for (final ev in stream) {
+        // Baris angka jelas untuk log: byte/speed bila ada, kalau tidak
+        // detail mentahnya (mis. "rootfs 45%").
+        final numbers = _progressNumbers(ev);
         _logAdd(
           '${ev.displayLabel} ${ev.pct}% — '
-          '${ev.detail.isEmpty ? 'berjalan' : ev.detail}',
+          '${numbers ?? (ev.detail.isEmpty ? 'berjalan' : ev.detail)}',
         );
         setState(() {
           _stage = ev.stage;
           _rawStage = ev.rawStage;
           _pct = ev.pct;
           _detail = ev.detail;
+          _ev = ev;
         });
       }
       _logAdd('Pemasangan lingkungan selesai.');
@@ -134,8 +139,57 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
         _rawStage = '';
         _pct = 0;
         _detail = '';
+        _ev = null;
       });
     }
+  }
+
+  /// Label ukuran terpasang: byte penuh (sizeBytes) bila Kotlin baru
+  /// mengirimnya, kalau tidak sizeMB lama — selalu terformat manusiawi
+  /// (koma desimal Indonesia), tidak pernah string kosong.
+  String _rootfsSizeLabel(RootfsStatus rootfs) {
+    final bytes = rootfs.sizeBytes;
+    if (bytes != null && bytes > 0) {
+      return formatBytes(bytes) ?? '—';
+    }
+    if (rootfs.sizeMB > 0) {
+      return '${rootfs.sizeMB.toStringAsFixed(1).replaceAll('.', ',')} MB';
+    }
+    return '—';
+  }
+
+  /// Baris angka manusiawi dari event unduh: "12,4 MB / 73,2 MB (1,8 MB/s)".
+  /// Getter model (downloadedText/totalText/speedText) bila Kotlin baru
+  /// mengirim byte; fallback parse string detail lama ("rootfs 45%" /
+  /// "ekstraksi 60%") supaya tetap ada info angka di semua versi bridge.
+  String? _progressNumbers(ProgressEvent ev) {
+    final d = ev.downloadedText;
+    final t = ev.totalText;
+    final speed = ev.speedText;
+    if (d != null && t != null) {
+      return '$d / $t${speed != null ? ' ($speed)' : ''}';
+    }
+    if (d != null && speed != null) {
+      return '$d ($speed)';
+    }
+    return _pctFromDetail(ev.detail) != null ? ev.detail : null;
+  }
+
+  /// Deteksi apakah detail lama berupa "something NN%" (Kotlin lama
+  /// mengirim detail seperti "rootfs 45%") — dipakai apa adanya sebagai
+  /// baris angka.
+  static final RegExp _pctDetailRe = RegExp(r'\d+%\s*$');
+
+  String? _pctFromDetail(String detail) =>
+      detail.isEmpty ? null : (_pctDetailRe.hasMatch(detail) ? detail : null);
+
+  /// Baris detail pada kartu progress: bila baris angka fallback sama
+  /// persis dengan detail mentah (Kotlin lama), detail tidak dicetak
+  /// dobel — baris angka sudah mewakilinya.
+  String _progressDetailLine(ProgressEvent? ev, String? numbers) {
+    final detail = ev?.detail ?? _detail;
+    if (numbers != null && numbers == detail) return '';
+    return detail.isEmpty ? 'Proses berjalan…' : detail;
   }
 
   Future<void> _startServer() async {
@@ -151,7 +205,8 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     try {
       final s = await _bridge.startServer();
       _logAdd(
-        'Server berjalan di 127.0.0.1:${s.port} (pid ${s.pid}).',
+        'Server berjalan — Port ${s.port} · PID ${s.pid} · '
+        'aktif ${s.uptimeLabel}.',
       );
       setState(() {
         _server = s;
@@ -217,6 +272,9 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     // Bar indeterminate saat tombol Mulai/Hentikan menunggu native —
     // supaya UI tidak terlihat mati (progress selalu terlihat).
     final busyLabel = _busyLabel;
+    // Event progress aktif → baris angka jelas (MB/kecepatan) bila ada.
+    final ev = _ev;
+    final numbers = ev == null ? null : _progressNumbers(ev);
 
     return Scaffold(
       appBar: AppBar(title: const Text('Runtime')),
@@ -228,24 +286,31 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
           // tidak tampil dobel 100% setelah selesai.
           StatusCard(
             title: 'Lingkungan rootfs',
+            info: rootfs == null
+                ? null
+                : rootfs.installed
+                    ? 'Terpasang — opencode ${rootfs.version.isEmpty ? '—' : rootfs.version} · ${_rootfsSizeLabel(rootfs)}'
+                    : null,
             detail: rootfs == null
                 ? 'Memeriksa status pemasangan…'
                 : rootfs.installed
-                    ? 'Terpasang — opencode ${rootfs.version.isEmpty ? '(versi terkunci)' : rootfs.version}, ${rootfs.sizeMB.toStringAsFixed(0)} MB.'
+                    ? 'Lingkungan rootfs Debian + biner opencode siap '
+                        'dipakai; server bisa dijalankan kapan saja.'
                     : 'Belum terpasang. Tekan "Pasang Lingkungan" untuk '
                         'mengunduh & memasang rootfs Debian + opencode.',
             icon: 'runtime',
           ),
 
           // Kartu progress instalasi aktif — label tahap besar, persen
-          // headline (mis. 24%), baris detail, dan bar determinate; semua
-          // inline di dalam kartu status, bukan hanya di log bootstrap.
+          // headline (mis. 24%), baris angka (MB/kecepatan), baris detail,
+          // dan bar determinate; semua inline di dalam kartu status.
           if (installing || unknownBusy)
             StatusCard(
               title: _rawStage.isNotEmpty && _stage == RuntimeStage.idle
                   ? _rawStage
                   : stageLabel(_stage),
-              detail: _detail.isEmpty ? 'Proses berjalan…' : _detail,
+              info: numbers,
+              detail: _progressDetailLine(ev, numbers),
               icon: 'download',
               tone: StatusTone.run,
               progress: _pct,
@@ -265,14 +330,20 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
               indeterminate: true,
             ),
 
-          // Kartu server.
+          // Kartu server — port, PID, uptime sebagai baris angka jelas.
           StatusCard(
             title: 'Server opencode',
+            info: server == null
+                ? null
+                : server.running
+                    ? 'Port ${server.port > 0 ? server.port : '—'} · '
+                        'PID ${server.pid > 0 ? server.pid : '—'} · '
+                        'aktif ${server.uptimeLabel}'
+                    : null,
             detail: server == null
                 ? 'Memeriksa status server…'
                 : server.running
-                    ? 'Berjalan di 127.0.0.1:${server.port} (pid '
-                        '${server.pid}) — hidup ${server.uptimeLabel}.'
+                    ? 'Server opencode siap menerima permintaan dari app.'
                     : 'Tidak berjalan. Tekan "Mulai Server" untuk '
                         'menjalankan proot + opencode serve.',
             icon: 'server',

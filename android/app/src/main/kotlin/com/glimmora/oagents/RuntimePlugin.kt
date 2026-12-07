@@ -23,8 +23,8 @@ import java.util.concurrent.atomic.AtomicLong
  * Bridge native OAgents.
  *
  * MethodChannel : oagents/runtime  (rootfsStatus, isBundled, installRootfs,
- *                                   startServer, stopServer, serverStatus,
- *                                   execInRootfs, httpProxy)
+ *                                   importBundle, startServer, stopServer,
+ *                                   serverStatus, execInRootfs, httpProxy)
  * EventChannel  : oagents/progress ({stage, pct, detail} + kolom opsional
  *                                   downloaded/total/bps saat unduhan —
  *                                   Dart lama tetap baca stage/pct/detail)
@@ -133,6 +133,10 @@ class RuntimePlugin(private val context: Context) {
             // memilih jalur pemasangan offline tanpa mencoba unduhan.
             "isBundled" -> executor.execute(safe(call, result) { result.success(jsonToNative(isBundled())) })
             "installRootfs" -> executor.execute(safe(call, result) { installRootfs(call.arguments, result) })
+            // importBundle: pasang paket OFFLINE "rootfs+opencode.tar.gz" yang
+            // dipilih pengguna dari storage (absolut, biasanya cache
+            // file_picker) — rootfs+opencode terpasang TANPA unduhan.
+            "importBundle" -> executor.execute(safe(call, result) { importBundle(call.arguments, result) })
             "startServer" -> executor.execute(safe(call, result) { startServer(call.arguments, result) })
             "stopServer" -> executor.execute(safe(call, result) { stopServer(result) })
             "serverStatus" -> executor.execute(safe(call, result) { serverStatus(result) })
@@ -558,6 +562,297 @@ class RuntimePlugin(private val context: Context) {
             .put("ok", true)
             .put("stage", "installing")
             .put("detail", "rootfs ${version} terpasang (${formatBytes(finalSizeBytes)})")
+    }
+
+    // --- importBundle --------------------------------------------------------
+    // arg: {path} — berkas absolut "rootfs+opencode.tar.gz" dari storage
+    // (cache file_picker). Entri DI ROOT arsip luar (format kanonik release:
+    // rootfs.tar.gz + opencode + opencode.version; varian tar plain memakai
+    // rootfs.sha256 + rootfs.tar sebagai gantinya):
+    //   rootfs.tar.gz    → rootfs gzip kanonik rilis; SHA256 file HARUS ==
+    //                      DEFAULT_ROOTFS_SHA256 (env.lock) sebelum dipasang.
+    //   rootfs.sha256    → (opsional) hash hex rootfs.tar PLAIN berikutnya;
+    //                      harus muncul SEBELUM entri rootfs.tar.
+    //   rootfs.tar       → rootfs tar PLAIN; WAJIB didahului rootfs.sha256,
+    //                      sha stream harus cocok → ekstraksi.
+    //   opencode         → biner (dipasang ke rootfs/bin/opencode + chmod,
+    //                      idiom jalur bundled/download).
+    //   opencode.version → versi opencode (marker versi di rootfs ikut).
+    // Parser arsip luar SATU-PASS memakai ulang primitif parser existing
+    // (readFully/skipFully/trimString/…); isi rootfs diekstrak lewat
+    // extractTarAuto TANPA mengubah perilakunya (magic bytes gzip).
+    // Progress: stage "importing" (salinan entri 0-50) → "extracting"
+    // (0-100, persis jalur install) → "installing" (0-100).
+    // Balasan: {ok, stage, detail:"rootfs <versi> terpasang (impor)"} —
+    // kegagalan {ok:false, error} seperti installRootfs (kontrak bridge).
+    private fun importBundle(arg: Any?, result: MethodChannel.Result) {
+        try {
+            val args = toJsonObject(arg)
+            val path = args.optString("path")
+            if (path.isEmpty()) throw IOException("path paket impor kosong")
+            val bundle = File(path)
+            if (!bundle.isFile) throw IOException("berkas paket impor tidak ada: $path")
+
+            emitProgress(
+                "importing", 0,
+                "membaca paket impor ${bundle.name} (${formatBytes(bundle.length())})",
+            )
+
+            // Bersihkan rootfs lama dulu — persis pre-step installRootfs
+            // (gagal di tengah arsip meninggalkan rootfs kosong, bukan
+            // campuran lama-baru).
+            val rootfs = File(context.filesDir, ROOTFS_DIR_NAME)
+            if (rootfs.exists()) deleteRecursively(rootfs)
+            if (!rootfs.mkdirs()) throw IOException("gagal membuat ${rootfs.path}")
+
+            val cache = context.cacheDir
+            if (!cache.isDirectory && !cache.mkdirs()) throw IOException("gagal membuat ${cache.path}")
+
+            var tempRootfsTar: File? = null
+            var tempOpencode: File? = null
+            try {
+                // Arsip luar: gzip (magic 1f 8b, reuse isGzipFile) atau tar plain.
+                val input: java.io.InputStream =
+                    if (isGzipFile(bundle)) {
+                        java.util.zip.GZIPInputStream(bundle.inputStream(), BUFFER_SIZE)
+                    } else {
+                        bundle.inputStream()
+                    }
+                input.use { gz ->
+                    val header = ByteArray(512)
+                    var pendingRootfsSha: String? = null
+                    var rootfsExtracted = false
+                    var opencodeTemp: File? = null
+                    var versionText = ""
+                    while (true) {
+                        val n = readFully(gz, header)
+                        if (n < 512) break // EOF
+                        if (isAllZero(header)) break // end-of-archive
+                        var name = trimString(header, 0, 100)
+                        var sizeStr = trimString(header, 124, 12)
+                        var size = if (sizeStr.isEmpty()) 0L else parseOctalSafe(sizeStr)
+                        var typeFlag = header[156].toInt() and 0xFF
+                        val prefix = trimString(header, 345, 155)
+                        if (typeFlag == 76) { // 'L' GNU longname
+                            val nameBlock = ByteArray(size.toInt())
+                            readFully(gz, nameBlock)
+                            skipFully(gz, pad512(size) - size)
+                            name = trimZero(nameBlock)
+                            val n2 = readFully(gz, header)
+                            if (n2 < 512) break
+                            sizeStr = trimString(header, 124, 12)
+                            size = if (sizeStr.isEmpty()) 0L else parseOctalSafe(sizeStr)
+                            typeFlag = header[156].toInt() and 0xFF
+                            val prefix2 = trimString(header, 345, 155)
+                            name = if (prefix2.isNotEmpty()) "$prefix2/$name" else name
+                        } else if (prefix.isNotEmpty()) {
+                            name = "$prefix/$name"
+                        }
+                        // Normalisasi nama entri: buang prefix "./".
+                        val entry = name.removePrefix("./")
+                        if (entry.isEmpty() || !typeFlag.isRegularFileFlag()) {
+                            // direktori / symlink / PAX dsb: skip data + padding.
+                            skipFully(gz, pad512(size))
+                            continue
+                        }
+                        var handled = false
+                        when (entry) {
+                            "rootfs.tar.gz", "rootfs.tar" -> {
+                                if (rootfsExtracted) {
+                                    // Entri rootfs dobel — yang pertama menang.
+                                    skipFully(gz, pad512(size))
+                                } else {
+                                    val isGzForm = entry == "rootfs.tar.gz"
+                                    // Format gzip kanonik: hash env.lock; varian
+                                    // tar plain: hash dari entri rootfs.sha256
+                                    // yang datang sebelumnya (release kanonik
+                                    // tidak membawa entri ini).
+                                    val expectedSha = if (isGzForm) {
+                                        DEFAULT_ROOTFS_SHA256
+                                    } else {
+                                        pendingRootfsSha
+                                            ?: throw IOException(
+                                                "entri rootfs.tar tanpa rootfs.sha256 — " +
+                                                    "paket impor tidak sesuai format kanonik",
+                                            )
+                                    }
+                                    val temp =
+                                        File(cache, "rootfs-import${if (isGzForm) ".tar.gz" else ".tar"}")
+                                    tempRootfsTar = temp
+                                    val md = java.security.MessageDigest.getInstance("SHA-256")
+                                    copyEntryWithProgress(gz, size, temp, "rootfs paket impor", 0, 40, md)
+                                    val actual = hexOf(md)
+                                    if (!actual.equals(expectedSha, ignoreCase = true)) {
+                                        throw IOException(
+                                            "SHA256 rootfs paket impor tak cocok: $actual != $expectedSha",
+                                        )
+                                    }
+                                    // Gunzip (bila gzip) + ekstrak ke
+                                    // filesDir/rootfs — extractTarAuto memilih
+                                    // format lewat magic bytes, tidak diubah.
+                                    val formatLabel = if (isGzForm) "tar.gz" else "tar plain"
+                                    emitProgress(
+                                        "extracting", 0,
+                                        "mengekstrak rootfs $formatLabel (${formatBytes(temp.length())})",
+                                    )
+                                    extractTarAuto(temp, rootfs) { pct, extractedBytes ->
+                                        emitProgress(
+                                            "extracting", pct,
+                                            "ekstraksi rootfs: ${formatBytes(extractedBytes)} terekstrak",
+                                            extractedBytes, null, null,
+                                        )
+                                    }
+                                    rootfsExtracted = true
+                                    handled = true
+                                }
+                            }
+                            "rootfs.sha256" -> {
+                                pendingRootfsSha = readEntryText(gz, size, entry)
+                                handled = true
+                            }
+                            "opencode" -> {
+                                val temp = File(cache, "opencode-import.bin")
+                                tempOpencode = temp
+                                copyEntryWithProgress(gz, size, temp, "opencode", 40, 10, null)
+                                opencodeTemp = temp
+                                handled = true
+                            }
+                            "opencode.version" -> {
+                                versionText = readEntryText(gz, size, entry)
+                                handled = true
+                            }
+                            else -> skipFully(gz, pad512(size)) // entri tak dikenal
+                        }
+                        if (handled) skipFully(gz, pad512(size) - size)
+                    }
+
+                    // --- validasi isi minimal ---
+                    if (!rootfsExtracted) {
+                        throw IOException(
+                            "paket impor tidak berisi rootfs.tar.gz / rootfs.tar yang valid",
+                        )
+                    }
+                    val ocTemp = opencodeTemp
+                        ?: throw IOException("paket impor tidak berisi opencode")
+                    val version = versionText.trim()
+                    if (version.isEmpty()) {
+                        throw IOException("paket impor tidak berisi opencode.version")
+                    }
+
+                    // --- pasang biner opencode: idiom jalur bundled/download ---
+                    emitProgress(
+                        "installing", 0,
+                        "memasang biner opencode (${formatBytes(ocTemp.length())})",
+                    )
+                    val binDir = File(rootfs, "bin")
+                    if (!binDir.isDirectory && !binDir.mkdirs()) {
+                        throw IOException("gagal membuat ${binDir.path}")
+                    }
+                    val opencode = File(binDir, "opencode")
+                    // FIX F2 idiom: magic bytes 1f 8b → tarball gzip satu entri;
+                    // selain itu biner mentah disalin langsung.
+                    if (isGzipFile(ocTemp)) {
+                        extractSingleFileTar(ocTemp, opencode)
+                    } else {
+                        ocTemp.copyTo(opencode, overwrite = true)
+                    }
+                    if (!opencode.setExecutable(true, false)) {
+                        Log.w(TAG, "chmod +x gagal untuk ${opencode.path}")
+                    }
+
+                    // Marker versi di rootfs — persis post-install jalur
+                    // bundled/download (dibaca rootfsStatus untuk detail).
+                    File(rootfs, "opencode.version").writeText(version)
+
+                    val finalSizeBytes = dirSize(rootfs)
+                    emitProgress(
+                        "installing", 100,
+                        "rootfs siap: ${formatBytes(finalSizeBytes)} (${finalSizeBytes} B)",
+                    )
+                    result.successJson(
+                        JSONObject()
+                            .put("ok", true)
+                            .put("stage", "installing")
+                            .put("detail", "rootfs ${version} terpasang (impor)"),
+                    )
+                }
+            } finally {
+                // Berkas sementara di cache dibersihkan apa pun hasilnya.
+                tempRootfsTar?.delete()
+                tempOpencode?.delete()
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "importBundle gagal", t)
+            // Kontrak {ok:false,error} — Dart membaca field "error".
+            emitProgress("error", 0, t.message ?: t.javaClass.simpleName)
+            result.successJson(
+                okError(t)
+                    .put("stage", "installing")
+                    .put("detail", t.message ?: t.javaClass.simpleName),
+            )
+        }
+    }
+
+    /** Hex digest — pasangan sha256Hex untuk hash yang dihitung saat salin. */
+    private fun hexOf(md: java.security.MessageDigest): String =
+        md.digest().joinToString("") { "%02x".format(it) }
+
+    /**
+     * Salin `size` byte entri tar → [target] dengan kemajuan "importing"
+     * (throttle 64KB, pola copyAssetWithProgress) + SHA256 opsional yang
+     * dihitung dari stream saat salin (satu-pass, tanpa baca ulang).
+     */
+    private fun copyEntryWithProgress(
+        input: java.io.InputStream,
+        size: Long,
+        target: File,
+        label: String,
+        pctBase: Int,
+        pctSpan: Int,
+        digest: java.security.MessageDigest?,
+    ) {
+        FileOutputStream(target).use { out ->
+            val buf = ByteArray(BUFFER_SIZE)
+            var done = 0L
+            var lastEmitted = -1L
+            while (done < size) {
+                val toRead = minOf(buf.size.toLong(), size - done).toInt()
+                val n = input.read(buf, 0, toRead)
+                if (n < 0) {
+                    throw IOException("paket impor terpotong di entri $label (${done}/${size} B)")
+                }
+                out.write(buf, 0, n)
+                if (digest != null) digest.update(buf, 0, n)
+                done += n
+                if (done - lastEmitted >= PROGRESS_BYTE_STEP) {
+                    lastEmitted = done
+                    emitEntryProgress(label, done, size, pctBase, pctSpan)
+                }
+            }
+            // Panci akhir: pastikan UI mencapai total lengkap entri ini.
+            emitEntryProgress(label, done, size, pctBase, pctSpan)
+        }
+    }
+
+    private fun emitEntryProgress(label: String, done: Long, size: Long, pctBase: Int, pctSpan: Int) {
+        val pct = if (size > 0) pctBase + (done * pctSpan / size).toInt() else pctBase
+        emitProgress(
+            "importing", pct.coerceIn(0, 100),
+            "$label: ${formatBytes(done)} / ${formatBytes(size)}",
+            done, size, null,
+        )
+    }
+
+    /** Baca entri teks kecil (rootfs.sha256 / opencode.version) dari stream tar. */
+    private fun readEntryText(input: java.io.InputStream, size: Long, entry: String): String {
+        if (size <= 0L || size > 64L * 1024L) {
+            throw IOException("entri $entry tidak valid (ukuran ${size} B)")
+        }
+        val buf = ByteArray(size.toInt())
+        if (readFully(input, buf) < size) {
+            throw IOException("paket impor terpotong di entri $entry")
+        }
+        return String(buf, Charsets.UTF_8).trim()
     }
 
     /**

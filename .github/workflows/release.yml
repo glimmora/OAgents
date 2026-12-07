@@ -3,7 +3,9 @@
 #   1. lite    : APK kecil, rootfs+opencode diunduh runtime (perilaku lama).
 #   2. bundled : rootfs tarball + biner opencode dibundel sebagai asset APK
 #                (install offline; APK ~150-200MB).
-# Plus AAB (lite saja), verifikasi tanda tangan (apksigner bila ada;
+# Plus AAB (lite saja), arsip impor rootfs+opencode.tar.gz (varian bundled;
+# 3 entri di ROOT arsip: rootfs.tar.gz, opencode, opencode.version — untuk
+# impor/instalasi offline), verifikasi tanda tangan (apksigner bila ada;
 # fallback keytool+jarsigner), lalu buat GitHub Release dengan changelog +
 # sha256sum. Semua komentar dalam bahasa Indonesia.
 
@@ -178,6 +180,53 @@ jobs:
           fi
           # Ukuran tidak masuk git: folder ini hanya hidup di runner.
           git status --short android/app/src/bundled || true
+          # ---- Arsip impor rootfs+opencode untuk GitHub Release --------------
+          # Dibuat SETELAH semua guard di atas lulus. Sumber di /tmp/oagents-dl
+          # sudah terverifikasi (rootfs.tar.gz == ROOTFS_SHA256 env.lock oleh
+          # guard sha di atas; tar hanya membungkus ulang, tidak mengubah byte).
+          # Entri berada di ROOT arsip: rootfs.tar.gz, opencode, opencode.version.
+          mkdir -p import-asset
+          cp "${ASSET_DIR}/opencode" /tmp/oagents-dl/opencode
+          cp "${ASSET_DIR}/opencode.version" /tmp/oagents-dl/opencode.version
+          tar -czf "import-asset/rootfs+opencode.tar.gz" -C /tmp/oagents-dl rootfs.tar.gz opencode opencode.version
+          # Guard isi: arsip HARUS berisi PERSIS 3 entri root (tanpa nested).
+          echo "Isi arsip impor:"
+          tar -tzf "import-asset/rootfs+opencode.tar.gz"
+          IMP_ACTUAL="$(tar -tzf "import-asset/rootfs+opencode.tar.gz" | sort)"
+          IMP_EXPECT="$(printf 'opencode\nopencode.version\nrootfs.tar.gz')"
+          if [ "${IMP_ACTUAL}" != "${IMP_EXPECT}" ]; then
+            echo "::error::Arsip impor harus berisi persis 3 entri root: rootfs.tar.gz, opencode, opencode.version."
+            exit 1
+          fi
+          # Guard magic: arsip luar HARUS gzip asli (1f 8b).
+          IMP_MAGIC="$(head -c 2 "import-asset/rootfs+opencode.tar.gz" | od -An -tx1 | tr -d ' \n')"
+          echo "Magic bytes arsip impor: ${IMP_MAGIC}"
+          if [ "${IMP_MAGIC}" != "1f8b" ]; then
+            echo "::error::Arsip impor bukan gzip (magic ${IMP_MAGIC})."
+            exit 1
+          fi
+          # Guard ukuran isi arsip (rootfs.tar.gz ~77MB, opencode ~269MB).
+          IMP_MIN_BYTES=$((20 * 1024 * 1024))
+          IMP_ROOTFS_SIZE=$(stat -c%s /tmp/oagents-dl/rootfs.tar.gz)
+          IMP_OPENCODE_SIZE=$(stat -c%s /tmp/oagents-dl/opencode)
+          if [ "${IMP_ROOTFS_SIZE}" -lt "${IMP_MIN_BYTES}" ] || [ "${IMP_OPENCODE_SIZE}" -lt "${IMP_MIN_BYTES}" ]; then
+            echo "::error::Isi arsip impor mencurigakan (rootfs.tar.gz=${IMP_ROOTFS_SIZE}B, opencode=${IMP_OPENCODE_SIZE}B)."
+            exit 1
+          fi
+          # Hash file sumber (sudah == ROOTFS_SHA256 oleh guard di atas) +
+          # hash arsip final; tar tidak mengubah byte file yang dibungkusnya.
+          sha256sum /tmp/oagents-dl/rootfs.tar.gz "import-asset/rootfs+opencode.tar.gz"
+          echo "Arsip impor siap"
+
+      # ---- Upload arsip impor untuk job publish (bundled) -----------------
+      - name: Upload arsip impor rootfs+opencode (bundled)
+        if: matrix.flavor == 'bundled'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-import-paket
+          path: import-asset/rootfs+opencode.tar.gz
+          if-no-files-found: error
+          retention-days: 7
 
       # ---- Build: APK per-ABI (flavor: lite | bundled) -------------------
       # Bukti run gagal v0.1.2 (47624387084): tanpa --target-platform,
@@ -315,7 +364,8 @@ jobs:
 
   # ---- Publish: satu job tunggal membuat GitHub Release -------------------
   # Matriks build jalan paralel; publish menunggu keduanya supaya kedua APK
-  # (lite + bundled) masuk Release yang sama (satu tag).
+  # (lite + bundled) + arsip impor rootfs+opencode.tar.gz (bundled) masuk
+  # Release yang sama (satu tag).
   publish:
     name: publish (GitHub Release)
     needs: release
@@ -336,6 +386,13 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Unduh arsip impor rootfs+opencode (bundled)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-import-paket
+          path: dist
+          merge-multiple: true
+
       # Notes disusun di salah satu job matriks (file sama, merge-multiple
       # menimpa dengan konten identik).
       - name: Ringkas notes
@@ -347,8 +404,27 @@ jobs:
           cp "${NOTES}" ./release_notes.md
           cat release_notes.md
 
+      # Arsip impor di-upload dari path file tunggal → upload-artifact v4
+      # menaruhnya di root artifact; normalisasi tetap dilakukan (pelajaran
+      # FIX F3: jangan percaya struktur nested) agar glob publish
+      # dist/rootfs+opencode.tar.gz pasti match dan nama aset di Release
+      # menjadi persis "rootfs+opencode.tar.gz".
+      - name: Normalisasi arsip impor di dist
+        run: |
+          FOUND="$(find dist -type f -name 'rootfs+opencode.tar.gz' | head -n1)"
+          if [ -z "${FOUND}" ]; then
+            echo "::error::Arsip impor rootfs+opencode.tar.gz tidak ada di dist (artifact release-import-paket)."
+            find dist -maxdepth 3 -type f || true
+            exit 1
+          fi
+          if [ "${FOUND}" != "dist/rootfs+opencode.tar.gz" ]; then
+            mv "${FOUND}" "dist/rootfs+opencode.tar.gz"
+          fi
+          ls -la dist/rootfs+opencode.tar.gz
+          sha256sum dist/rootfs+opencode.tar.gz
+
       # ---- GitHub Release -------------------------------------------------
-      - name: Buat GitHub Release (APK lite+bundled + AAB + notes)
+      - name: Buat GitHub Release (APK lite+bundled + AAB + arsip impor + notes)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
@@ -360,5 +436,6 @@ jobs:
             dist/OAgents-v*-lite-arm64.apk
             dist/OAgents-v*-bundled-arm64.apk
             dist/*.aab
+            dist/rootfs+opencode.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

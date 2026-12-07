@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -228,6 +230,15 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     return detail.isEmpty ? 'Proses berjalan…' : detail;
   }
 
+  /// Judul kartu progress: tahap enum dikenal → label Indonesia; tahap baru
+  /// "importing" (impor paket offline) → label Indonesia lokal (enum model
+  /// tidak diubah); tahap mentah lain tampil apa adanya (fallback existing).
+  String _stageTitle() {
+    if (_stage != RuntimeStage.idle) return stageLabel(_stage);
+    if (_rawStage == 'importing') return 'Mengimpor paket';
+    return _rawStage;
+  }
+
   Future<void> _startServer() async {
     if (_busy) return;
     setState(() {
@@ -291,6 +302,139 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     }
   }
 
+  /// Impor paket offline "rootfs+opencode.tar.gz" dari storage: pilih berkas
+  /// lewat file_picker → dialog konfirmasi → invoke `importBundle` di native
+  /// (rootfs+opencode terpasang TANPA unduhan).
+  ///
+  /// Urutannya mengikuti pola installRootfs di bridge: stream progress
+  /// DI-SUBSCRIBE SEBELUM invoke (Kotlin hanya membalas method setelah
+  /// seluruh impor selesai — subscribe setelahnya membuat event terbuang).
+  /// Kartu progress existing menangani event; kartu lingkungan/log ikut
+  /// diperbarui, gagal → pesan galat idiom existing.
+  Future<void> _importPackage() async {
+    if (_busy) return;
+    FilePickerResult? picked;
+    try {
+      picked = await FilePicker.platform.pickFiles(type: FileType.any);
+    } catch (e) {
+      // Picker gagal (plugin tidak tersedia dsb.) — diperlakukan seperti
+      // batal, tanpa popup tambahan.
+      picked = null;
+    }
+    if (!mounted) return;
+    final files = picked?.files ?? const <PlatformFile>[];
+    final file = files.isEmpty ? null : files.first;
+    final path = file?.path;
+    if (file == null || path == null) return; // batal senyap (null)
+    final confirmed = await _confirmImport(file.name, path);
+    if (!confirmed) return;
+    if (_busy || !mounted) return;
+
+    setState(() {
+      _busy = true;
+      _error = null;
+      _stage = RuntimeStage.idle;
+      _rawStage = 'importing';
+      _pct = 0;
+      _detail = 'Mengimpor paket ${file.name}…';
+    });
+    _logAdd('Impor paket dimulai: ${file.name}.');
+    final sub = _bridge.progressEvents().listen((ev) {
+      final numbers = _progressNumbers(ev);
+      _logAdd(
+        '${ev.displayLabel} ${ev.pct}% — '
+        '${numbers ?? (ev.detail.isEmpty ? 'berjalan' : ev.detail)}',
+      );
+      setState(() {
+        _stage = ev.stage;
+        _rawStage = ev.rawStage;
+        _pct = ev.pct;
+        _detail = ev.detail;
+        _ev = ev;
+      });
+    });
+    try {
+      final reply = await _bridge.importBundle(path);
+      _logAdd('Impor paket selesai — ${reply['detail'] ?? 'ok'}.');
+    } on BridgeException catch (e) {
+      _logAdd('Galat: ${e.message}');
+      setState(() {
+        _error = e.message;
+        _stage = RuntimeStage.error;
+      });
+    } finally {
+      // Jendela drain singkat untuk event terakhir yang dikirim Kotlin
+      // sesaat sebelum balasan method (pola installRootfs di bridge).
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      // cancel() TIDAK di-await: pada Stream.empty/_nullFuture future
+      // selesai di root zone — await membuat lanjutan finally tertunda di
+      // luar zona FakeAsync test (mounted jadi false saat teardown).
+      unawaited(sub.cancel());
+      if (mounted) {
+        // Status sesungguhnya dari refresh — kartu progress hilang dan
+        // kartu lingkungan kembali akurat (idiom finally _install).
+        await _refreshAll();
+        setState(() {
+          _busy = false;
+          _stage = _rootfs?.ok == true ? RuntimeStage.ready : RuntimeStage.idle;
+          _rawStage = '';
+          _pct = 0;
+          _detail = '';
+          _ev = null;
+        });
+      }
+    }
+  }
+
+  /// Dialog konfirmasi impor: nama berkas + ukuran + peringatan durasi
+  /// ekstraksi. True hanya bila pengguna menekan "Impor".
+  Future<bool> _confirmImport(String name, String path) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Impor paket offline?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 4),
+            Text('Ukuran: ${_fileSizeLabel(path)}'),
+            const SizedBox(height: 12),
+            const Text(
+              'Ekstraksi butuh beberapa menit — jangan tutup app selama '
+              'proses berjalan.',
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Impor'),
+          ),
+        ],
+      ),
+    );
+    return ok ?? false;
+  }
+
+  /// Label ukuran berkas terpilih (formatBytes manusiawi). Berkas yang tidak
+  /// bisa dibaca (mis. path palsu pada test) → "tidak diketahui".
+  String _fileSizeLabel(String path) {
+    try {
+      final bytes = File(path).lengthSync();
+      final label = formatBytes(bytes);
+      if (label != null) return label;
+    } catch (_) {
+      // Berkas tidak ada / tidak terbaca — jatuh ke fallback di bawah.
+    }
+    return 'tidak diketahui';
+  }
+
   // ------------------------------------------------------------- UI
 
   @override
@@ -344,7 +488,9 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
                     ? 'Lingkungan rootfs Debian + biner opencode siap '
                         'dipakai; server bisa dijalankan kapan saja.'
                     : 'Belum terpasang. Tekan "Pasang Lingkungan" untuk '
-                        'mengunduh & memasang rootfs Debian + opencode.',
+                        'mengunduh & memasang rootfs Debian + opencode, atau '
+                        '"Impor paket…" untuk memasang dari berkas '
+                        'rootfs+opencode.tar.gz tanpa unduhan.',
             icon: 'runtime',
           ),
 
@@ -353,9 +499,7 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
           // dan bar determinate; semua inline di dalam kartu status.
           if (installing || unknownBusy)
             StatusCard(
-              title: _rawStage.isNotEmpty && _stage == RuntimeStage.idle
-                  ? _rawStage
-                  : stageLabel(_stage),
+              title: _stageTitle(),
               info: numbers,
               detail: _progressDetailLine(ev, numbers),
               icon: 'download',
@@ -419,6 +563,20 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
                   icon: const Icon(Icons.download_outlined, size: 18),
                   label: const Text('Pasang Lingkungan'),
                 ),
+                // Impor paket offline — tampil hanya saat rootfs belum
+                // terpasang: pilih "rootfs+opencode.tar.gz" dari storage,
+                // dipasang tanpa unduhan (outline aksen, satu baris tombol
+                // dengan aksi existing).
+                if (rootfs != null && !rootfs.installed)
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _importPackage,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: ZPalette.primary,
+                      side: const BorderSide(color: ZPalette.primary),
+                    ),
+                    icon: const Icon(Icons.folder_open_outlined, size: 18),
+                    label: const Text('Impor paket…'),
+                  ),
                 FilledButton.tonalIcon(
                   onPressed: _busy || !(rootfs?.installed ?? false)
                       ? null

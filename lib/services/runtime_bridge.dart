@@ -116,6 +116,32 @@ class RuntimeBridge {
     });
   }
 
+  /// `importBundle` — pasang paket OFFLINE "rootfs+opencode.tar.gz" yang
+  /// dipilih pengguna dari storage ([path] absolut dari cache file_picker).
+  /// Rootfs + opencode terpasang TANPA unduhan; proses terpancarkan lewat
+  /// event `oagents/progress` (stage importing/extracting/installing) yang
+  /// dibaca pemanggil lewat [progressEvents].
+  ///
+  /// Balasan native {ok, stage, detail} dikembalikan sebagai Map apa adanya;
+  /// kegagalan → BridgeException (baik {ok:false,error} hasil normal maupun
+  /// PlatformException kanal — aturan kontrak bridge sama seperti
+  /// `startServer`).
+  Future<Map<String, dynamic>> importBundle(String path) async {
+    final raw = await _invoke('importBundle', <String, dynamic>{'path': path});
+    final map = _ensureMapOrNull(raw);
+    if (map == null) {
+      throw const BridgeException(
+        'Hasil native bukan JSON objek — format bridge tidak sesuai kontrak.',
+      );
+    }
+    if (map['ok'] == false) {
+      throw BridgeException(
+        map['error']?.toString() ?? 'importBundle gagal',
+      );
+    }
+    return map;
+  }
+
   // ---------------------------------------------------------------- server
 
   /// `startServer` — proot + `opencode serve` dengan env kredensial dari

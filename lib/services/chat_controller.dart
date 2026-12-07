@@ -449,6 +449,10 @@ class ChatController extends ChangeNotifier {
 
   /// Keputusan pengguna dari kartu izin inline.
   Future<void> decidePermission(PermissionRequest request, bool allowed) async {
+    // T4 (audit 2026-12-07): mutasi objek yang DIRENDER kartu —
+    // tanpa ini tombol Setuju/Tolak tetap aktif & POST ganda.
+    request.decided = allowed;
+    notifyListeners();
     // Immutable update: ganti objek lama di daftar dengan versi ber-decided
     // supaya UI (kartu) membangun ulang state tanpa mutasi tersembunyi.
     final updated = PermissionRequest(

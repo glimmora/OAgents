@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- K3 (audit 2026-12-07): targetSdk 35 melarang cleartext HTTP secara
+     default — HttpURLConnection ke http://127.0.0.1:4096 (opencode
+     loopback) melempar "Cleartext not permitted". Cleartext HANYA
+     diizinkan untuk loopback; semua host lain tetap wajib HTTPS. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain>127.0.0.1</domain>
+        <domain>localhost</domain>
+    </domain-config>
+</network-security-config>

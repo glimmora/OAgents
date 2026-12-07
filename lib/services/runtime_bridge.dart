@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
@@ -36,25 +37,48 @@ class RuntimeBridge {
 
   /// `installRootfs` — unduh → verifikasi → ekstrak → pasang.
   /// Mengembalikan Stream event kemajuan dari `oagents/progress`.
+  ///
+  /// Channel progress di-SUBSCRIBE PERTAMA, sebelum invoke: Kotlin hanya
+  /// membalas method SETELAH seluruh instalasi selesai — subscribe setelah
+  /// ack membuat semua event progress terbuang (bug K2 audit 2026-12-07:
+  /// bar 0% beku + `await for` menggantung). Stream ditutup dari sisi Dart
+  /// setelah balasan + jendela drain pendek.
   Stream<ProgressEvent> installRootfs({
     String? rootfsUrl,
     String? opencodeUrl,
     String? version,
-  }) async* {
+  }) {
     // Args dikirim sebagai Map biasa (bukan string JSON) — sesuai kontrak
-    // codec StandardMethodCodec; Kotlin lama yang mem-parse toString()
-    // tetap menerima bentuk Map.
+    // codec StandardMessageCodec.
     final args = <String, dynamic>{
       if (rootfsUrl != null) 'rootfsUrl': rootfsUrl,
       if (opencodeUrl != null) 'opencodeUrl': opencodeUrl,
       if (version != null) 'version': version,
     };
-    // Permintaan mulai: galat {ok:false} dilempar sebagai BridgeException.
-    final ack = _ensureMap(await _invoke('installRootfs', args));
-    if (ack['ok'] == false) {
-      throw BridgeException(ack['error']?.toString() ?? 'installRootfs gagal');
-    }
-    yield* progressEvents();
+    final controller = StreamController<ProgressEvent>();
+    StreamSubscription<ProgressEvent>? sub;
+    sub = progressEvents().listen(controller.add);
+    unawaited(() async {
+      try {
+        final ack = _ensureMap(await _invoke('installRootfs', args));
+        // Event terakhir dikirim sesaat sebelum balasan metode; beri jendela
+        // drain singkat supaya tidak terpotong saat controller ditutup.
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        if (ack['ok'] == false) {
+          throw BridgeException(
+            ack['error']?.toString() ??
+                ack['detail']?.toString() ??
+                'installRootfs gagal',
+          );
+        }
+      } catch (e, st) {
+        controller.addError(e, st);
+      } finally {
+        await sub?.cancel();
+        await controller.close();
+      }
+    }());
+    return controller.stream;
   }
 
   /// Event `oagents/progress` mentah sebagai stream bertipe aman.

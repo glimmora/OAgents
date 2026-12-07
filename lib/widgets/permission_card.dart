@@ -118,7 +118,7 @@ class PermissionCard extends StatelessWidget {
                   Expanded(
                     child: Text(
                       decided
-                          ? 'Disetujuji — menunggu eksekusi lanjut.'
+                          ? 'Disetujui — menunggu eksekusi lanjut.'
                           : 'Ditolak — eksekusi tool dibatalkan.',
                       style: TextStyle(
                         color: scheme.onSurface.withOpacity(0.75),

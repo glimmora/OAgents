@@ -116,12 +116,12 @@ void main() {
       expect(find.byType(SnackBar), findsNothing);
     });
 
-    testWidgets('sudah diputuskan → status "Disetujuji" tanpa tombol',
+    testWidgets('sudah diputuskan → status "Disetujui" tanpa tombol',
         (tester) async {
       final r = req(decided: true);
       await tester.pumpWidget(_wrap(PermissionCard(request: r)));
       expect(find.text('Setuju'), findsNothing);
-      expect(find.textContaining('Disetujuji'), findsOneWidget);
+      expect(find.textContaining('Disetujui'), findsOneWidget);
     });
 
     testWidgets('ringkasan kosong → em-dash, bukan celah kosong',

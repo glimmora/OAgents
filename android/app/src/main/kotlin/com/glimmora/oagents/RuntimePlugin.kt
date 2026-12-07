@@ -74,15 +74,15 @@ class RuntimePlugin(private val context: Context) {
     }
 
     // --- State server ------------------------------------------------------
-    private var process: Process? = null
-    private var serverPort: Int = -1
-    private var startedAtMs: Long = 0L
-    private var pid: Int = -1
+    @Volatile private var process: Process? = null
+    @Volatile private var serverPort: Int = -1
+    @Volatile private var startedAtMs: Long = 0L
+    @Volatile private var pid: Int = -1
     private val executor: ExecutorService = Executors.newCachedThreadPool { r ->
         Thread(r, "oagents-runtime").apply { isDaemon = true }
     }
     private val watcherStop = AtomicBoolean(false)
-    private var restartCount = 0
+    @Volatile private var restartCount = 0
     private val generation = AtomicLong(0)
     private var progressSink: EventChannel.EventSink? = null
 
@@ -238,20 +238,28 @@ class RuntimePlugin(private val context: Context) {
     private fun newConnection(url: String): HttpURLConnection =
         URL(url).openConnection() as HttpURLConnection
 
-    private fun readBody(connection: HttpURLConnection): String = try {
-        val stream = if (connection.responseCode >= 400) connection.errorStream else connection.inputStream
-        stream?.use { input ->
-            val out = java.io.ByteArrayOutputStream()
-            val buf = ByteArray(READ_CHUNK)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                out.write(buf, 0, n)
+    // K1 (audit 2026-12-07): buffer HARUS bertahan saat read-timeout —
+    // stream SSE /log?follow=true & /wait diam >60 dtk lalu timeout; versi
+    // lama membuang seluruh event yang sudah terbaca (teks balasan agent
+    // hilang). Kembalikan parsial + putuskan koneksi.
+    private fun readBody(connection: HttpURLConnection): String {
+        val out = java.io.ByteArrayOutputStream()
+        try {
+            val stream = if (connection.responseCode >= 400) connection.errorStream else connection.inputStream
+            stream?.use { input ->
+                val buf = ByteArray(READ_CHUNK)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                }
             }
-            out.toString("UTF-8")
-        } ?: ""
-    } catch (t: Throwable) {
-        ""
+        } catch (t: Throwable) {
+            Log.d(TAG, "readBody berakhir parsial (${t.javaClass.simpleName}): ${t.message}")
+        } finally {
+            try { connection.disconnect() } catch (_: Throwable) {}
+        }
+        return out.toString("UTF-8")
     }
 
 
@@ -354,8 +362,10 @@ class RuntimePlugin(private val context: Context) {
                 .put("detail", "rootfs ${version} terpasang (${dirSize(rootfs) / (1024 * 1024)} MB)"))
         } catch (t: Throwable) {
             Log.e(TAG, "installRootfs gagal", t)
-            result.successJson(JSONObject()
-                .put("ok", false)
+            // Kontrak {ok:false,error} (BRIDGE_CONTRACT.md) — Dart membaca
+            // field "error"; "detail" hanya untuk log/UI.
+            emitProgress("error", 0, t.message ?: t.javaClass.simpleName)
+            result.successJson(okError(t)
                 .put("stage", "installing")
                 .put("detail", t.message ?: t.javaClass.simpleName))
         }
@@ -790,16 +800,23 @@ class RuntimePlugin(private val context: Context) {
                 // Destroy process tree: proot + anak-anaknya.
                 // Android tidak punya Process.destroyForcibly untuk tree, jadi
                 // SIGKILL group via kill -9 -PID bila tersedia, lalu destroy().
+                // K4 (audit 2026-12-07): pidOf = -1 di Android <14 —
+                // "kill -TERM --1" memberi sinyal ke SEMUA proses UID
+                // aplikasi termasuk app sendiri (exit mendadak saat
+                // Hentikan/Mulai). Shell-kill hanya bila pid valid; fallback
+                // destroy() ke child selalu berjalan.
                 val pidToKill = pidOf(p)
-                try {
-                    val killer = ProcessBuilder("sh", "-c", "kill -TERM -${pidToKill} 2>/dev/null || kill -TERM ${pidToKill}")
-                        .start()
-                    killer.waitFor(5, TimeUnit.SECONDS)
-                } catch (ignored: Throwable) {
+                if (pidToKill > 0) {
+                    try {
+                        val killer = ProcessBuilder("sh", "-c", "kill -TERM -${pidToKill} 2>/dev/null || kill -TERM ${pidToKill}")
+                            .start()
+                        killer.waitFor(5, TimeUnit.SECONDS)
+                    } catch (ignored: Throwable) {
+                    }
+                    Thread.sleep(300)
                 }
-                Thread.sleep(300)
                 if (p.isAlive) {
-                    if (killForcibly) {
+                    if (killForcibly && pidToKill > 0) {
                         try {
                             ProcessBuilder("sh", "-c", "kill -9 -${pidToKill} 2>/dev/null || kill -9 ${pidToKill}").start()
                         } catch (ignored: Throwable) {

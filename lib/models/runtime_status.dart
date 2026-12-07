@@ -35,6 +35,9 @@ String stageLabel(RuntimeStage stage) {
 }
 
 /// Parser tahap dari string event `oagents/progress` maupun hasil metode.
+/// Tahap tak dikenal → [RuntimeStage.idle]; nama mentahnya tetap dibawa
+/// [ProgressEvent.rawStage] supaya UI bisa menampilkan nama mentahnya
+/// (bukan kosong / "Menganggur" yang menyesatkan).
 RuntimeStage stageFromString(String? raw) {
   switch (raw?.toLowerCase()) {
     case 'downloading':
@@ -136,21 +139,36 @@ class ServerStatus {
 class ProgressEvent {
   const ProgressEvent({
     required this.stage,
+    this.rawStage = '',
     required this.pct,
     required this.detail,
   });
 
   factory ProgressEvent.fromJson(Map<String, dynamic> json) {
+    final rawStage = json['stage']?.toString() ?? '';
     return ProgressEvent(
-      stage: stageFromString(json['stage']?.toString()),
+      stage: stageFromString(rawStage),
+      rawStage: rawStage,
       pct: _clampPct(json['pct']),
       detail: json['detail']?.toString() ?? '',
     );
   }
 
   final RuntimeStage stage;
+
+  /// Nama tahap mentah persis dari Kotlin (mis. `patching`) — dipakai UI
+  /// saat [stage] tidak termuat di enum (idle fallback), supaya nama tahap
+  /// baru tetap tampil apa adanya, bukan kosong.
+  final String rawStage;
+
   final int pct;
   final String detail;
+
+  /// Label tampilan: label Indonesia untuk tahap yang dikenal, atau nama
+  /// mentahnya bila tahap tidak termuat di enum (fallback idle).
+  String get displayLabel => stage == RuntimeStage.idle && rawStage.isNotEmpty
+      ? rawStage
+      : stageLabel(stage);
 
   static int _clampPct(Object? v) {
     final d = v is num ? v.toDouble() : double.tryParse(v.toString()) ?? 0;

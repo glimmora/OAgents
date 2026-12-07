@@ -22,6 +22,13 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
   RootfsStatus? _rootfs;
   ServerStatus? _server;
   RuntimeStage _stage = RuntimeStage.idle;
+
+  /// Nama tahap mentah dari Kotlin bila tidak termuat di enum (fallback).
+  String _rawStage = '';
+
+  /// Label bar indeterminate saat tombol aksi menunggu native (Mulai/
+  /// Hentikan) — kosong berarti tidak ada bar indeterminate aktif.
+  String _busyLabel = '';
   int _pct = 0;
   String _detail = '';
   bool _busy = false;
@@ -90,6 +97,7 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
       _busy = true;
       _error = null;
       _stage = RuntimeStage.downloading;
+      _rawStage = '';
       _pct = 0;
       _detail = 'Memulai pengunduhan rootfs Debian…';
     });
@@ -98,20 +106,17 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
       final stream = _bridge.installRootfs();
       await for (final ev in stream) {
         _logAdd(
-          '${stageLabel(ev.stage)} ${ev.pct}% — '
+          '${ev.displayLabel} ${ev.pct}% — '
           '${ev.detail.isEmpty ? 'berjalan' : ev.detail}',
         );
         setState(() {
           _stage = ev.stage;
+          _rawStage = ev.rawStage;
           _pct = ev.pct;
           _detail = ev.detail;
         });
       }
       _logAdd('Pemasangan lingkungan selesai.');
-      setState(() {
-        _stage = RuntimeStage.ready;
-        _pct = 100;
-      });
     } on BridgeException catch (e) {
       _logAdd('Galat: ${e.message}');
       setState(() {
@@ -119,8 +124,17 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
         _stage = RuntimeStage.error;
       });
     } finally {
-      setState(() => _busy = false);
+      // Jangan biarkan 100% macet terlihat selamanya: reset ke status
+      // sesungguhnya dari rootfsStatus() — kartu progress hilang dan kartu
+      // lingkungan kembali menampilkan "Terpasang" (bar disembunyikan).
       await _refreshRootfs();
+      setState(() {
+        _busy = false;
+        _stage = _rootfs?.ok == true ? RuntimeStage.ready : RuntimeStage.idle;
+        _rawStage = '';
+        _pct = 0;
+        _detail = '';
+      });
     }
   }
 
@@ -128,6 +142,7 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     if (_busy) return;
     setState(() {
       _busy = true;
+      _busyLabel = 'Menjalankan…';
       _error = null;
       _stage = RuntimeStage.booting;
       _detail = 'Menjalankan proot + opencode serve…';
@@ -152,7 +167,10 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
         _stage = RuntimeStage.error;
       });
     } finally {
-      setState(() => _busy = false);
+      setState(() {
+        _busy = false;
+        _busyLabel = '';
+      });
       await _refreshServer();
     }
   }
@@ -161,6 +179,7 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     if (_busy) return;
     setState(() {
       _busy = true;
+      _busyLabel = 'Menghentikan…';
       _error = null;
     });
     _logAdd('Hentikan server opencode.');
@@ -173,7 +192,10 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
       _logAdd('Galat: ${e.message}');
       setState(() => _error = e.message);
     } finally {
-      setState(() => _busy = false);
+      setState(() {
+        _busy = false;
+        _busyLabel = '';
+      });
       await _refreshServer();
     }
   }
@@ -189,13 +211,21 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
             _stage == RuntimeStage.verifying ||
             _stage == RuntimeStage.extracting ||
             _stage == RuntimeStage.installing);
+    // Tahap tak dikenal (idle fallback) saat sibuk → tampilkan nama mentahnya.
+    final unknownBusy =
+        _busy && _stage == RuntimeStage.idle && _rawStage.isNotEmpty;
+    // Bar indeterminate saat tombol Mulai/Hentikan menunggu native —
+    // supaya UI tidak terlihat mati (progress selalu terlihat).
+    final busyLabel = _busyLabel;
 
     return Scaffold(
       appBar: AppBar(title: const Text('Runtime')),
       body: ListView(
         padding: const EdgeInsets.only(top: 8, bottom: 16),
         children: [
-          // Kartu lingkungan (rootfs + opencode).
+          // Kartu lingkungan (rootfs + opencode) — tanpa bar progres:
+          // progres instalasi punya kartu sendiri di bawahnya supaya
+          // tidak tampil dobel 100% setelah selesai.
           StatusCard(
             title: 'Lingkungan rootfs',
             detail: rootfs == null
@@ -205,17 +235,34 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
                     : 'Belum terpasang. Tekan "Pasang Lingkungan" untuk '
                         'mengunduh & memasang rootfs Debian + opencode.',
             icon: 'runtime',
-            progress: installing ? _pct : null,
           ),
 
-          // Kartu progress instalasi aktif.
-          if (installing)
+          // Kartu progress instalasi aktif — label tahap besar, persen
+          // headline (mis. 24%), baris detail, dan bar determinate; semua
+          // inline di dalam kartu status, bukan hanya di log bootstrap.
+          if (installing || unknownBusy)
             StatusCard(
-              title: stageLabel(_stage),
+              title: _rawStage.isNotEmpty && _stage == RuntimeStage.idle
+                  ? _rawStage
+                  : stageLabel(_stage),
               detail: _detail.isEmpty ? 'Proses berjalan…' : _detail,
               icon: 'download',
               tone: StatusTone.run,
               progress: _pct,
+              emphasized: true,
+            ),
+
+          // Bar indeterminate "Menjalankan…" saat tombol Mulai Server /
+          // Hentikan ditekan — layar tidak pernah terlihat mati.
+          if (busyLabel.isNotEmpty)
+            StatusCard(
+              title: busyLabel,
+              detail: _stage == RuntimeStage.booting
+                  ? 'Menunggu proot + opencode serve siap…'
+                  : 'Menunggu server berhenti…',
+              icon: 'run',
+              tone: StatusTone.run,
+              indeterminate: true,
             ),
 
           // Kartu server.

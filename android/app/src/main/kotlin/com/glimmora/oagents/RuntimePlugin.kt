@@ -118,7 +118,7 @@ class RuntimePlugin(private val context: Context) {
             // kirim result.error — tanpa ini Future Dart tidak pernah
             // resolve dan layar macet di status "Memeriksa…" (audit sesi
             // 2026-12-06 Temuan 3).
-            "rootfsStatus" -> executor.execute(safe(call, result) { result.success(rootfsStatus()) })
+            "rootfsStatus" -> executor.execute(safe(call, result) { result.success(jsonToNative(rootfsStatus())) })
             "installRootfs" -> executor.execute(safe(call, result) { installRootfs(call.arguments, result) })
             "startServer" -> executor.execute(safe(call, result) { startServer(call.arguments, result) })
             "stopServer" -> executor.execute(safe(call, result) { stopServer(result) })
@@ -148,6 +148,72 @@ class RuntimePlugin(private val context: Context) {
     }
 
     // --- Helper JSON -------------------------------------------------------
+    // Kontrak codec Flutter: Dart Map dikirim sebagai Java HashMap oleh
+    // StandardMessageCodec, BUKAN string JSON — HashMap.toString() menghasilkan
+    // "{key=value}" yang tidak bisa di-parse JSONObject (bug rantai
+    // "Hasil native bukan JSON objek"). Helper ini menerima keduanya.
+    fun toJsonObject(arg: Any?): JSONObject = when (arg) {
+        null -> JSONObject()
+        is JSONObject -> arg
+        is Map<*, *> -> {
+            val out = JSONObject()
+            for ((k, v) in arg) out.put(k.toString(), toJsonValue(v))
+            out
+        }
+        is String -> try {
+            JSONObject(arg)
+        } catch (t: Throwable) {
+            // String bukan JSON objek valid — kembalikan kosong, bukan crash.
+            JSONObject()
+        }
+        else -> JSONObject()
+    }
+
+    /** Nilai nested (Map/List) direkursi; skalar apa adanya. */
+    private fun toJsonValue(v: Any?): Any? = when (v) {
+        null -> JSONObject.NULL
+        is Map<*, *> -> toJsonObject(v)
+        is List<*> -> org.json.JSONArray().also { arr -> for (e in v) arr.put(toJsonValue(e)) }
+        else -> v // angka/boolean/String: org.json menangani konversi
+    }
+
+    /** Ubah JSONObject ke Map murni — codec hanya menerima java.util.Map;
+     *  org.json.JSONObject mentah membuat StandardMessageCodec.writeValue
+     *  melempar IllegalArgumentException "Unsupported value" dan balasan
+     *  channel tidak pernah sampai ke Dart (Future menggantung). Nested:
+     *  objek → Map, array → List, NULL → null. */
+    fun jsonToNative(j: JSONObject): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        val keys = j.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            out[k] = when (val v = j.opt(k)) {
+                is JSONObject -> jsonToNative(v)
+                is org.json.JSONArray -> jsonListNative(v)
+                null, JSONObject.NULL -> null
+                else -> v // angka/boolean/String: didukung codec apa adanya
+            }
+        }
+        return out
+    }
+
+    private fun jsonListNative(a: org.json.JSONArray): List<Any?> {
+        val out = ArrayList<Any?>(a.length())
+        for (i in 0 until a.length()) {
+            out.add(when (val v = a.opt(i)) {
+                is JSONObject -> jsonToNative(v)
+                is org.json.JSONArray -> jsonListNative(v)
+                null, JSONObject.NULL -> null
+                else -> v
+            })
+        }
+        return out
+    }
+
+    /** Satu-satunya titik pengiriman hasil: JSONObject dikonversi Map dulu
+     *  supaya Dart menerima Map (kontrak _ensureMap), bukan String JSON. */
+    private fun MethodChannel.Result.successJson(json: JSONObject) = success(jsonToNative(json))
+
     private fun okError(t: Throwable): JSONObject =
         JSONObject().put("ok", false).put("error", t.message ?: t.javaClass.simpleName)
 
@@ -160,7 +226,9 @@ class RuntimePlugin(private val context: Context) {
             .put("detail", detail)
         Log.d(TAG, "progress $stage $pct% — $detail")
         try {
-            progressSink?.success(event.toString())
+            // Kirim sebagai Map (codec → Map di Dart), bukan string JSON;
+            // JSONObject mentah tidak dikenal StandardMessageCodec.
+            progressSink?.success(jsonToNative(event))
         } catch (t: Throwable) {
             Log.w(TAG, "gagal emit progress: ${t.message}")
         }
@@ -217,7 +285,7 @@ class RuntimePlugin(private val context: Context) {
     // event progress dipancarkan selama proses berjalan.
     private fun installRootfs(arg: Any?, result: MethodChannel.Result) {
         try {
-            val args = arg?.let { JSONObject(arg.toString()) } ?: JSONObject()
+            val args = toJsonObject(arg)
             // Default = env.lock terkunci (rootfs Debian 13 arm64 + opencode
             // glibc). Dart boleh mengirim URL pengganti (mis. mirror) — tanpa
             // argumen sama sekali pun tetap jalan (bug lama: arg kosong ditolak).
@@ -280,18 +348,16 @@ class RuntimePlugin(private val context: Context) {
             opencodeTar.delete()
 
             emitProgress("installing", 100, "rootfs siap: ${dirSize(rootfs) / (1024 * 1024)} MB")
-            result.success(JSONObject()
+            result.successJson(JSONObject()
                 .put("ok", true)
                 .put("stage", "installing")
-                .put("detail", "rootfs ${version} terpasang (${dirSize(rootfs) / (1024 * 1024)} MB)")
-                .toString())
+                .put("detail", "rootfs ${version} terpasang (${dirSize(rootfs) / (1024 * 1024)} MB)"))
         } catch (t: Throwable) {
             Log.e(TAG, "installRootfs gagal", t)
-            result.success(JSONObject()
+            result.successJson(JSONObject()
                 .put("ok", false)
                 .put("stage", "installing")
-                .put("detail", t.message ?: t.javaClass.simpleName)
-                .toString())
+                .put("detail", t.message ?: t.javaClass.simpleName))
         }
     }
 
@@ -566,7 +632,7 @@ class RuntimePlugin(private val context: Context) {
     //              --port <port> --hostname 127.0.0.1
     private fun startServer(arg: Any?, result: MethodChannel.Result) {
         try {
-            val args = arg?.let { JSONObject(arg.toString()) } ?: JSONObject()
+            val args = toJsonObject(arg)
             val port = args.optInt("port", 4096)
             if (port <= 0 || port > 65535) throw IllegalArgumentException("port tidak valid: $port")
             val workDirPath = args.optString("workDir")
@@ -640,14 +706,13 @@ class RuntimePlugin(private val context: Context) {
 
             startWatcher()
 
-            result.success(JSONObject()
+            result.successJson(JSONObject()
                 .put("ok", true)
                 .put("pid", pid)
-                .put("port", port)
-                .toString())
+                .put("port", port))
         } catch (t: Throwable) {
             Log.e(TAG, "startServer gagal", t)
-            result.success(okError(t).toString())
+            result.successJson(okError(t))
         }
     }
 
@@ -759,9 +824,9 @@ class RuntimePlugin(private val context: Context) {
             serverPort = -1
             pid = -1
             startedAtMs = 0L
-            result.success(ok().toString())
+            result.successJson(ok())
         } catch (t: Throwable) {
-            result.success(okError(t).toString())
+            result.successJson(okError(t))
         }
     }
 
@@ -792,14 +857,13 @@ class RuntimePlugin(private val context: Context) {
                     false
                 }
             }
-            result.success(JSONObject()
+            result.successJson(JSONObject()
                 .put("running", running && healthy)
                 .put("pid", if (running) pid else -1)
                 .put("port", if (serverPort > 0) serverPort else -1)
-                .put("upMs", if (running && startedAtMs > 0) System.currentTimeMillis() - startedAtMs else 0)
-                .toString())
+                .put("upMs", if (running && startedAtMs > 0) System.currentTimeMillis() - startedAtMs else 0))
         } catch (t: Throwable) {
-            result.success(okError(t).toString())
+            result.successJson(okError(t))
         }
     }
 
@@ -807,7 +871,7 @@ class RuntimePlugin(private val context: Context) {
     // arg: {cmd, timeoutMs}
     private fun execInRootfs(arg: Any?, result: MethodChannel.Result) {
         try {
-            val args = arg?.let { JSONObject(arg.toString()) } ?: JSONObject()
+            val args = toJsonObject(arg)
             val cmd = args.optString("cmd")
             if (cmd.isEmpty()) throw IllegalArgumentException("cmd kosong")
             val timeoutMs = args.optLong("timeoutMs", 60_000L)
@@ -855,31 +919,28 @@ class RuntimePlugin(private val context: Context) {
                 p.destroyForcibly()
                 tOut.cancel(true)
                 tErr.cancel(true)
-                result.success(JSONObject()
+                result.successJson(JSONObject()
                     .put("ok", false)
                     .put("exitCode", -1)
                     .put("stdout", stdout.toString())
-                    .put("stderr", stderr.toString() + "\n[timeout setelah ${timeoutMs}ms]")
-                    .toString())
+                    .put("stderr", stderr.toString() + "\n[timeout setelah ${timeoutMs}ms]"))
                 return
             }
             tOut.get(2, TimeUnit.SECONDS)
             tErr.get(2, TimeUnit.SECONDS)
             val exitCode = try { p.exitValue() } catch (ignored: Throwable) { -1 }
-            result.success(JSONObject()
+            result.successJson(JSONObject()
                 .put("ok", exitCode == 0)
                 .put("exitCode", exitCode)
                 .put("stdout", stdout.toString())
-                .put("stderr", stderr.toString())
-                .toString())
+                .put("stderr", stderr.toString()))
         } catch (t: Throwable) {
             Log.e(TAG, "execInRootfs gagal", t)
-            result.success(JSONObject()
+            result.successJson(JSONObject()
                 .put("ok", false)
                 .put("exitCode", -1)
                 .put("stdout", "")
-                .put("stderr", t.message ?: t.javaClass.simpleName)
-                .toString())
+                .put("stderr", t.message ?: t.javaClass.simpleName))
         }
     }
 
@@ -888,20 +949,23 @@ class RuntimePlugin(private val context: Context) {
     // Dipakai juga oleh HttpProxyPlugin (channel sama).
     fun httpProxy(arg: Any?, result: MethodChannel.Result) {
         try {
-            val args = arg?.let { JSONObject(arg.toString()) } ?: JSONObject()
+            // Map Dart (codec) kini terbaca langsung; String JSON pun masih
+            // didukung — field method/path/body/headers diambil dari sini.
+            val args = toJsonObject(arg)
             val method = args.optString("method", "GET").uppercase()
             val path = args.optString("path", "/")
             val body = if (args.isNull("body")) null else args.opt("body")
             val headersJson = args.optJSONObject("headers") ?: JSONObject()
 
             if (serverPort <= 0 || process == null || process?.isAlive != true) {
-                result.success(JSONObject()
+                // body = STRING JSON (kontrak ProxyResponse.body Dart) — bukan
+                // Map nested, supaya Dart bisa jsonDecode langsung.
+                result.successJson(JSONObject()
                     .put("status", 0)
                     .put("body", JSONObject()
                         .put("ok", false)
                         .put("error", "server belum berjalan")
-                        .toString())
-                    .toString())
+                        .toString()))
                 return
             }
 
@@ -928,16 +992,18 @@ class RuntimePlugin(private val context: Context) {
             val status = try { c.responseCode } catch (t: Throwable) { throw t }
             val responseBody = readBody(c)
             c.disconnect()
-            result.success(JSONObject()
+            result.successJson(JSONObject()
                 .put("status", status)
-                .put("body", responseBody)
-                .toString())
+                .put("body", responseBody))
         } catch (t: Throwable) {
             Log.e(TAG, "httpProxy gagal", t)
-            result.success(JSONObject()
+            // body = STRING JSON — kontrak ProxyResponse.body di Dart.
+            result.successJson(JSONObject()
                 .put("status", 0)
-                .put("body", JSONObject().put("ok", false).put("error", t.message ?: "httpProxy gagal").toString())
-                .toString())
+                .put("body", JSONObject()
+                    .put("ok", false)
+                    .put("error", t.message ?: "httpProxy gagal")
+                    .toString()))
         }
     }
 
@@ -947,7 +1013,9 @@ class RuntimePlugin(private val context: Context) {
         val latch = java.util.concurrent.CountDownLatch(1)
         httpProxy(arg, object : MethodChannel.Result {
             override fun success(res: Any?) {
-                json = try { JSONObject(res.toString()) } catch (ignored: Throwable) { JSONObject() }
+                // res kini JSONObject (Map di sisi Dart); String JSON lama
+                // tetap ditoleransi untuk pemanggil internal lawas.
+                json = toJsonObject(res)
                 latch.countDown()
             }
 

@@ -14,6 +14,8 @@ class StatusCard extends StatelessWidget {
     this.trailing,
     this.onTap,
     this.compact = false,
+    this.indeterminate = false,
+    this.emphasized = false,
   });
 
   final String title;
@@ -22,8 +24,16 @@ class StatusCard extends StatelessWidget {
   /// Simbol singkat (`ok`, `warn`, `run`, `info`) → ikon Material.
   final String? icon;
 
-  /// 0..100 — bila non-null, tampil LinearProgressIndicator di bawah detail.
+  /// 0..100 — bila non-null, tampil bar progres determinate + teks persen
+  /// besar di sampingnya (`42%`), bukan cuma log.
   final int? progress;
+
+  /// true → bar indeterminate (animasi mengalir, tanpa persen) untuk proses
+  /// tanpa angka kemajuan (mis. "Menjalankan…").
+  final bool indeterminate;
+
+  /// true → judul & persen dicetak lebih besar (kartu progress instalasi).
+  final bool emphasized;
 
   final StatusTone tone;
   final Widget? trailing;
@@ -34,6 +44,7 @@ class StatusCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final color = _toneColor(scheme);
+    final showProgress = progress != null || indeterminate;
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
       color: scheme.surfaceContainerLow,
@@ -55,19 +66,45 @@ class StatusCard extends StatelessWidget {
                   if (icon != null)
                     Padding(
                       padding: const EdgeInsets.only(right: 10),
-                      child: Icon(_iconData(icon!), color: color, size: 22),
+                      child: Icon(
+                        _iconData(icon!),
+                        color: color,
+                        size: emphasized ? 26 : 22,
+                      ),
                     ),
                   Expanded(
                     child: Text(
                       title,
                       style: TextStyle(
                         color: color,
-                        fontWeight: FontWeight.w600,
-                        fontSize: compact ? 13 : 15,
+                        fontWeight: FontWeight.w700,
+                        fontSize: emphasized
+                            ? 20
+                            : compact
+                                ? 13
+                                : 15,
                       ),
                     ),
                   ),
-                  if (trailing != null) trailing!,
+                  // Persen besar di kanan judul (hanya progres determinate).
+                  if (progress != null)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 10),
+                      child: Text(
+                        '$progress%',
+                        style: TextStyle(
+                          color: color,
+                          fontWeight: FontWeight.w800,
+                          fontFeatures: emphasized
+                              ? const [FontFeature.tabularFigures()]
+                              : null,
+                          fontSize: emphasized ? 34 : 20,
+                          height: 1,
+                        ),
+                      ),
+                    ),
+                  if (indeterminate && progress == null && trailing != null)
+                    trailing!,
                 ],
               ),
               if (detail != null && detail!.isNotEmpty) ...[
@@ -81,13 +118,17 @@ class StatusCard extends StatelessWidget {
                   ),
                 ),
               ],
-              if (progress != null) ...[
+              if (showProgress) ...[
                 const SizedBox(height: 10),
                 ClipRRect(
                   borderRadius: BorderRadius.circular(6),
                   child: LinearProgressIndicator(
-                    value: progress == 0 ? null : progress! / 100,
-                    minHeight: 6,
+                    // Determinate bila ada angka; indeterminate (null value)
+                    // saat mode berjalan tanpa persen — progress tetap tampil.
+                    value: indeterminate || progress == null
+                        ? null
+                        : (progress! / 100),
+                    minHeight: emphasized ? 10 : 6,
                     backgroundColor: scheme.surfaceContainerHighest,
                     color: color,
                   ),

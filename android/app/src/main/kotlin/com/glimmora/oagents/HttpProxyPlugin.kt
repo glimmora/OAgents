@@ -50,5 +50,5 @@ class HttpProxyPlugin(
     }
 
     /** Alternatif non-channel untuk pemanggilan internal Kotlin. */
-    fun proxy(arg: JSONObject): JSONObject = runtime.httpProxyJson(arg.toString())
+    fun proxy(arg: JSONObject): JSONObject = runtime.httpProxyJson(arg)
 }

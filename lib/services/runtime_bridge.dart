@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 
 import 'package:oagents/models/runtime_status.dart';
@@ -39,20 +41,28 @@ class RuntimeBridge {
     String? opencodeUrl,
     String? version,
   }) async* {
+    // Args dikirim sebagai Map biasa (bukan string JSON) — sesuai kontrak
+    // codec StandardMethodCodec; Kotlin lama yang mem-parse toString()
+    // tetap menerima bentuk Map.
     final args = <String, dynamic>{
       if (rootfsUrl != null) 'rootfsUrl': rootfsUrl,
       if (opencodeUrl != null) 'opencodeUrl': opencodeUrl,
       if (version != null) 'version': version,
     };
     // Permintaan mulai: galat {ok:false} dilempar sebagai BridgeException.
-    await _invoke('installRootfs', args);
+    final ack = _ensureMap(await _invoke('installRootfs', args));
+    if (ack['ok'] == false) {
+      throw BridgeException(ack['error']?.toString() ?? 'installRootfs gagal');
+    }
     yield* progressEvents();
   }
 
   /// Event `oagents/progress` mentah sebagai stream bertipe aman.
+  /// Kotlin versi lama mengirim event sebagai string JSON — ikut diterima.
   Stream<ProgressEvent> progressEvents() {
     return _events.receiveBroadcastStream().map((raw) {
-      if (raw is Map) return ProgressEvent.fromJson(_mapOf(raw));
+      final map = _ensureMapOrNull(raw);
+      if (map != null) return ProgressEvent.fromJson(map);
       return const ProgressEvent(stage: RuntimeStage.idle, pct: 0, detail: '');
     });
   }
@@ -148,18 +158,48 @@ class RuntimeBridge {
     }
   }
 
+  /// Menormalkan hasil native menjadi Map — toleran terhadap dua konvensi
+  /// Kotlin: hasil JSONObject sebagai Map (baru) atau string JSON (lama).
+  /// Bila [raw] null → BridgeException; bila hasil decode bukan objek →
+  /// BridgeException dengan pesan kontrak + tipe runtime untuk diagnostik.
   static Map<String, dynamic> _ensureMap(dynamic raw) {
-    if (raw is Map<String, dynamic>) return raw;
-    if (raw is Map) {
-      return raw.map((k, v) => MapEntry(k.toString(), v));
+    final map = _ensureMapOrNull(raw);
+    if (map != null) return map;
+    if (raw == null) {
+      throw const BridgeException('Kanal native mengirim null');
     }
-    throw const BridgeException(
-      'Hasil native bukan JSON objek — format bridge tidak sesuai kontrak.',
+    throw BridgeException(
+      'Hasil native bukan JSON objek — format bridge tidak sesuai kontrak. '
+      '(tipe diterima: ${raw.runtimeType})',
     );
   }
 
-  static Map<String, dynamic> _mapOf(Map raw) =>
-      raw.map((k, v) => MapEntry(k.toString(), v));
+  /// Versi [_ensureMap] yang mengembalikan null (tanpa lempar) untuk event
+  /// progress: event tak dikenal didegradasi diam-diam, stream tidak putus.
+  static Map<String, dynamic>? _ensureMapOrNull(dynamic raw) {
+    if (raw is Map<String, dynamic>) return raw;
+    if (raw is Map) return raw.map((k, v) => MapEntry(k.toString(), v));
+    if (raw is String) {
+      // Kotlin lama mengirim string JSON — coba decode ke objek.
+      final decoded = _tryDecodeJson(raw);
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is Map) {
+        return decoded.map((k, v) => MapEntry(k.toString(), v));
+      }
+    }
+    return null;
+  }
+
+  /// Decode JSON aman: null bila string kosong/rusak/bukan JSON.
+  static dynamic _tryDecodeJson(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    try {
+      return jsonDecode(trimmed);
+    } catch (_) {
+      return null;
+    }
+  }
 
   static int _toInt(dynamic v) {
     if (v is int) return v;

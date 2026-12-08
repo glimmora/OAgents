@@ -621,7 +621,7 @@ jobs:
       # Release kini 6 aset: 2 APK (lite, bundled), 1 AAB, 3 arsip impor
       # (nama aset = persis nama file dist).
       - name: Buat GitHub Release (APK lite+bundled + AAB + 3 arsip impor + notes)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           name: OAgents ${{ github.ref_name }}

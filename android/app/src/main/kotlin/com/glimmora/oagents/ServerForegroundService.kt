@@ -38,10 +38,8 @@ class ServerForegroundService : Service() {
         startInForeground(detail)
         // Wake lock PARTIAL — proot murni userspace; tanpa ini Doze bisa
         // membekukan proses saat layar mati lama.
-        @Suppress("DEPRECATION")
-        wakeLock = android.os.PowerManagerService.newWakeLock(
-            android.os.PowerManager.PARTIAL_WAKE_LOCK, "oagents:server"
-        ).apply {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "oagents:server").apply {
             setReferenceCounted(false)
             acquire(12 * 60 * 60 * 1000L) // maksimum 12 jam, aman baterai
         }
@@ -81,13 +79,13 @@ class ServerForegroundService : Service() {
         super.onDestroy()
     }
 
-    private var wakeLock: android.os.WakeLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
-            val nm = getSystemService(android.content.ContextConstants.NOTIFICATION_SERVICE) as NotificationManager
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,

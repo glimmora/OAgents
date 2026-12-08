@@ -93,6 +93,8 @@ class RootfsStatus {
     required this.ok,
     this.sizeBytes,
     this.bundled = false,
+    this.agentBrowserVersion,
+    this.python3Version,
   });
 
   factory RootfsStatus.fromJson(Map<String, dynamic> json) {
@@ -103,6 +105,8 @@ class RootfsStatus {
       ok: json['ok'] == true,
       sizeBytes: _asIntOrNull(json['sizeBytes']),
       bundled: json['bundled'] == true,
+      agentBrowserVersion: _asStringOrNull(json['agentBrowserVersion']),
+      python3Version: _asStringOrNull(json['python3Version']),
     );
   }
 
@@ -121,7 +125,21 @@ class RootfsStatus {
   /// bool (mis. string "true") ditolak demi aman.
   final bool bundled;
 
+  /// Versi agent-browser terpasang di rootfs — null bila Kotlin tidak
+  /// mengirim key-nya (tidak terpasang / Kotlin versi lama). Nilai apa pun
+  /// yang ada di-map ke string, bukan dilempar.
+  final String? agentBrowserVersion;
+
+  /// Versi python3 terpasang di rootfs — null bila absent (kontrak sama
+  /// dengan [agentBrowserVersion]).
+  final String? python3Version;
+
   static String _asString(Object? v) => v == null ? '' : v.toString();
+
+  /// String opsional: null/absent → null (bukan ''), nilai ada → string
+  /// apa pun tipenya — pola toleran yang sama dengan [_asString] tapi
+  /// mempertahankan "tidak dikirim" sebagai null.
+  static String? _asStringOrNull(Object? v) => v?.toString();
   static double _asDouble(Object? v) =>
       v is num ? v.toDouble() : double.tryParse(v.toString()) ?? 0;
 

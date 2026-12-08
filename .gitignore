@@ -29,3 +29,4 @@ proot
 # CI
 coverage/
 android/app/keystore.jks
+android/app/src/bundled/assets/

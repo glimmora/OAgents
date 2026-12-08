@@ -22,5 +22,16 @@ Lingkungan: rootfs **Debian 13** (glibc — biner opencode `linux-arm64`) via **
 - CI: push/PR → lint+unit (gate murah) → build APK → e2e emulator → auto-fix.
 - Rilis: tag `v*` → APK signed + AAB + GitHub Release (keystore via secrets).
 
+## Arsip Impor Offline
+Untuk perangkat tanpa internet, halaman Release menyediakan tiga arsip paket offline yang dipasang langsung dari storage (semua biner **arm64/AArch64**):
+
+| Arsip | Ukuran kasar | Isi entri |
+| --- | --- | --- |
+| `rootfs+opencode.tar.gz` | ±340 MB | 3 entri: rootfs **Debian 13 arm64** (penanda kompatibel opencode 2.4.1) + **opencode 2.4.1** |
+| `rootfs+opencode+agent-browser.tar.gz` | ±360 MB | 5 entri: paket di atas + **agent-browser 0.45.0** (vercel-labs, ELF arm64) |
+| `rootfs+opencode+agent-browser+python3.tar.gz` | ±410 MB | 7 entri: paket di atas + **CPython 3.12.16 standalone** (astral-sh, dipasang ke `/usr/local` rootfs) |
+
+Cara pakai: unduh arsip dari halaman Release → buka app → tab **Runtime** → tombol **"Impor paket…"** → pilih berkas → verifikasi SHA otomatis → terpasang. Integritas diverifikasi otomatis di app: **sha256** (rootfs) dan pemeriksaan **ELF** (agent-browser/python3) — impor gagal jika tak cocok.
+
 ## Lisensi
 MIT.

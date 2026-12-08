@@ -3,11 +3,17 @@
 #   1. lite    : APK kecil, rootfs+opencode diunduh runtime (perilaku lama).
 #   2. bundled : rootfs tarball + biner opencode dibundel sebagai asset APK
 #                (install offline; APK ~150-200MB).
-# Plus AAB (lite saja), arsip impor rootfs+opencode.tar.gz (varian bundled;
-# 3 entri di ROOT arsip: rootfs.tar.gz, opencode, opencode.version — untuk
-# impor/instalasi offline), verifikasi tanda tangan (apksigner bila ada;
-# fallback keytool+jarsigner), lalu buat GitHub Release dengan changelog +
-# sha256sum. Semua komentar dalam bahasa Indonesia.
+# Plus AAB (lite saja), 3 arsip impor untuk GitHub Release (varian bundled;
+# entri di ROOT arsip — untuk impor/instalasi offline tanpa unduhan runtime):
+#   1. rootfs+opencode.tar.gz                       (3 entri: rootfs.tar.gz,
+#      opencode, opencode.version)
+#   2. rootfs+opencode+agent-browser.tar.gz         (5 entri: + agent-browser,
+#      agent-browser.version)
+#   3. rootfs+opencode+agent-browser+python3.tar.gz (7 entri: + python3.tar.gz
+#      [bin/ lib/ … TANPA prefix python/] + python3.version)
+# Verifikasi tanda tangan (apksigner bila ada; fallback keytool+jarsigner),
+# lalu buat GitHub Release dengan changelog + sha256sum. Semua komentar
+# dalam bahasa Indonesia.
 
 name: Release
 
@@ -34,6 +40,17 @@ env:
   ROOTFS_SHA256: '99375072a03ae3ffc5c63d734e641e81431cfafd8ef8e990c3d9797cfdf41cc4'
   OPENCODE_URL: 'https://github.com/anomalyco/opencode/releases/download/v2.4.1/opencode-linux-arm64.tar.gz'
   OPENCODE_VERSION: '2.4.1'
+  # Biner agent-browser (Rust, ELF AArch64 glibc) — HARUS sama dengan
+  # env/env.lock; jika env.lock diperbarui, update baris ini juga.
+  AGENT_BROWSER_URL: 'https://github.com/vercel-labs/agent-browser/releases/download/v0.45.0/agent-browser-linux-arm64'
+  AGENT_BROWSER_SHA256: 'dcdab91ae7ce8ee3bd6a189e3e5ce41b8f713e4b07c25cb18506b984960cd224'
+  AGENT_BROWSER_VERSION: '0.45.0'
+  # CPython standalone resmi (python-build-standalone, aarch64 glibc,
+  # install_only; %2B = '+' pada nama file — pakai PERSIS). Tarball punya
+  # root prefix python/ — di-repack TANPA prefix untuk arsip impor.
+  PYTHON3_URL: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-aarch64-unknown-linux-gnu-install_only.tar.gz'
+  PYTHON3_SHA256: 'e1ce94941e27f99e4cdbabdfe5e82d05a35b76afbae977b8531d4afcd35b2566'
+  PYTHON3_VERSION: '3.12.16'
 
 jobs:
   release:
@@ -218,13 +235,187 @@ jobs:
           sha256sum /tmp/oagents-dl/rootfs.tar.gz "import-asset/rootfs+opencode.tar.gz"
           echo "Arsip impor siap"
 
-      # ---- Upload arsip impor untuk job publish (bundled) -----------------
-      - name: Upload arsip impor rootfs+opencode (bundled)
+      # ---- Unduh agent-browser (bundled; untuk arsip impor 5 & 7 entri) ---
+      # Biner Rust ELF AArch64 (glibc) dari vercel-labs; TIDAK dimasukkan
+      # ke asset APK bundled (APK tetap rootfs+opencode) — hanya dipakai
+      # untuk arsip impor rootfs+opencode+agent-browser.tar.gz dan
+      # rootfs+opencode+agent-browser+python3.tar.gz.
+      - name: Siapkan biner agent-browser (varian bundled)
+        if: matrix.flavor == 'bundled'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/oagents-dl
+          cd /tmp/oagents-dl
+          echo "Unduh agent-browser: ${AGENT_BROWSER_URL}"
+          curl -fL --retry 3 -o agent-browser "${AGENT_BROWSER_URL}"
+          # Verifikasi SHA256 (hash env.lock — integritas sebelum bundel).
+          AB_ACTUAL="$(sha256sum agent-browser | awk '{print $1}')"
+          if [ "${AB_ACTUAL}" != "${AGENT_BROWSER_SHA256}" ]; then
+            echo "::error::sha256 agent-browser tidak cocok: aktual=${AB_ACTUAL}, diharapkan=${AGENT_BROWSER_SHA256} — unduhan korup/rilis berubah?"
+            exit 1
+          fi
+          echo "sha256 agent-browser: OK (${AB_ACTUAL})"
+          # Guard magic: harus ELF (\x7fELF) dan e_machine 0xB7 (183, arm64).
+          python3 - <<'PY'
+          import sys
+          with open('agent-browser', 'rb') as f:
+              hdr = f.read(20)
+          if len(hdr) < 20 or hdr[:4] != b'\x7fELF':
+              print('::error::agent-browser bukan file ELF (magic salah).')
+              sys.exit(1)
+          if hdr[18] != 0xb7 or hdr[19] != 0x00:
+              print('::error::e_machine agent-browser != 183/arm64 (dapat 0x%02x%02x).' % (hdr[19], hdr[18]))
+              sys.exit(1)
+          print('agent-browser: ELF arm64 (e_machine=183) OK')
+          PY
+          chmod +x agent-browser
+          echo -n "${AGENT_BROWSER_VERSION}" > agent-browser.version
+          ls -la /tmp/oagents-dl/agent-browser /tmp/oagents-dl/agent-browser.version
+          cat agent-browser.version; echo
+
+      # ---- Arsip impor 5-entri (bundled) -----------------------------------
+      # rootfs+opencode+agent-browser.tar.gz (entri DI ROOT: rootfs.tar.gz,
+      # opencode, opencode.version, agent-browser, agent-browser.version) —
+      # paket impor lengkap untuk agen browser (biner tidak masuk APK).
+      - name: Bangun arsip impor rootfs+opencode+agent-browser (varian bundled)
+        if: matrix.flavor == 'bundled'
+        run: |
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/import-asset"
+          tar -czf "${GITHUB_WORKSPACE}/import-asset/rootfs+opencode+agent-browser.tar.gz" \
+            -C /tmp/oagents-dl rootfs.tar.gz opencode opencode.version agent-browser agent-browser.version
+          cd "${GITHUB_WORKSPACE}/import-asset"
+          # Guard: persis 5 entri di root (sorted compare).
+          ENTRIES="$(tar -tzf rootfs+opencode+agent-browser.tar.gz | sort)"
+          EXPECTED="$(printf 'agent-browser\nagent-browser.version\nopencode\nopencode.version\nrootfs.tar.gz\n')"
+          if [ "${ENTRIES}" != "${EXPECTED}" ]; then
+            echo "::error::Arsip impor 5-entri salah — isi: ${ENTRIES}"
+            exit 1
+          fi
+          echo "Isi arsip impor 5-entri:"
+          tar -tzf rootfs+opencode+agent-browser.tar.gz
+          # Guard: magic gzip 1f8b.
+          head -c 2 rootfs+opencode+agent-browser.tar.gz | od -An -tx1 | grep -q '1f 8b' \
+            || { echo "::error::Arsip impor+agent-browser bukan gzip (magic != 1f8b)."; exit 1; }
+          # Guard: komponen besar masing-masing >=20_000_000 B desimal
+          # (agent-browser asli 20192928 B — lolos; jangan pakai 21MB).
+          MIN_BYTES=20000000
+          for F in rootfs.tar.gz opencode agent-browser; do
+            S=$(tar -xzOf rootfs+opencode+agent-browser.tar.gz "${F}" | wc -c)
+            [ "${S}" -ge "${MIN_BYTES}" ] || { echo "::error::Entri ${F} terlalu kecil (${S}B < 20000000)."; exit 1; }
+          done
+          ( cd /tmp/oagents-dl && sha256sum agent-browser agent-browser.version )
+          sha256sum rootfs+opencode+agent-browser.tar.gz
+          echo "Arsip impor+agent-browser siap ($(stat -c%s rootfs+opencode+agent-browser.tar.gz) B)."
+
+      # ---- Siapkan python3 (PBS) + arsip impor 7-entri (bundled) ----------
+      # CPython standalone resmi (python-build-standalone, aarch64 glibc,
+      # install_only) → diekstrak lalu python/ DI-REPACK TANPA prefix agar
+      # entri ROOT python3.tar.gz = bin/ lib/ include/ share/ …. Dipakai
+      # untuk arsip impor rootfs+opencode+agent-browser+python3.tar.gz
+      # (7 entri di ROOT); python3 TIDAK masuk APK.
+      - name: Siapkan python3 + bangun arsip impor 7-entri (varian bundled)
+        if: matrix.flavor == 'bundled'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/oagents-dl /tmp/py3
+          cd /tmp/oagents-dl
+          echo "Unduh python3 (PBS): ${PYTHON3_URL}"
+          curl -fL --retry 3 -o python3-pbs.tar.gz "${PYTHON3_URL}"
+          # Verifikasi SHA256 unduhan (integritas sumber; PBS asli
+          # 53.297.029 B — guard ukuran di bawah menangkap unduhan Rusak).
+          PBS_ACTUAL="$(sha256sum python3-pbs.tar.gz | awk '{print $1}')"
+          if [ "${PBS_ACTUAL}" != "${PYTHON3_SHA256}" ]; then
+            echo "::error::sha256 python3-pbs.tar.gz tidak cocok: aktual=${PBS_ACTUAL}, diharapkan=${PYTHON3_SHA256}."
+            exit 1
+          fi
+          echo "sha256 python3-pbs.tar.gz: OK (${PBS_ACTUAL})"
+          PBS_SIZE=$(stat -c%s python3-pbs.tar.gz)
+          if [ "${PBS_SIZE}" -lt 40000000 ]; then
+            echo "::error::python3-pbs.tar.gz terlalu kecil (${PBS_SIZE}B < 40MB)."
+            exit 1
+          fi
+          # Ekstrak: PBS install_only punya root prefix python/ →
+          # /tmp/py3/python/{bin,lib,include,share,…}.
+          rm -rf /tmp/py3/python
+          tar -xzf python3-pbs.tar.gz -C /tmp/py3
+          ls /tmp/py3/python
+          # Guard layout: biner + symlink python3 + stdlib harus ada.
+          [ -e /tmp/py3/python/bin/python3 ] || { echo "::error::/tmp/py3/python/bin/python3 tidak ada."; exit 1; }
+          [ -L /tmp/py3/python/bin/python3 ] || { echo "::error::/tmp/py3/python/bin/python3 bukan symlink."; exit 1; }
+          [ -e /tmp/py3/python/bin/python3.12 ] || { echo "::error::/tmp/py3/python/bin/python3.12 tidak ada."; exit 1; }
+          [ -d /tmp/py3/python/lib/python3.12 ] || { echo "::error::stdlib lib/python3.12 tidak ada."; exit 1; }
+          # Guard ELF: python3 (via symlink → python3.12) harus ELF arm64
+          # (e_machine 183) — dibaca dengan struct, TIDAK dieksekusi
+          # (runner ubuntu x86_64 tidak bisa menjalankan biner arm64).
+          python3 - <<'PY'
+          import struct, sys
+          with open('/tmp/py3/python/bin/python3', 'rb') as f:
+              hdr = f.read(20)
+          if len(hdr) < 20 or hdr[:4] != b'\x7fELF':
+              print('::error::python3 bukan file ELF (magic salah).')
+              sys.exit(1)
+          em = struct.unpack_from('<H', hdr, 18)[0]
+          if em != 183:
+              print('::error::e_machine python3 != 183/arm64 (dapat %d).' % em)
+              sys.exit(1)
+          print('python3: ELF arm64 (e_machine=183) OK')
+          PY
+          # Repack TANPA prefix python/: entri ROOT arsip = bin/ lib/ ….
+          ( cd /tmp/py3/python && tar -czf /tmp/oagents-dl/python3.tar.gz $(ls -A) )
+          echo "Isi python3.tar.gz (10 entri pertama):"
+          # `|| true` penting: tar|head di bawah pipefail mati SIGPIPE (141)
+          # saat head menutup pipe setelah 10 baris.
+          tar -tzf python3.tar.gz | head -n 10 || true
+          PY3_TGZ_SIZE=$(stat -c%s python3.tar.gz)
+          if [ "${PY3_TGZ_SIZE}" -lt 40000000 ]; then
+            echo "::error::python3.tar.gz hasil repack terlalu kecil (${PY3_TGZ_SIZE}B < 40MB)."
+            exit 1
+          fi
+          echo -n "${PYTHON3_VERSION}" > python3.version
+          # ---- Arsip impor 7-entri (rootfs+opencode+agent-browser+python3) --
+          # Entri DI ROOT (7): rootfs.tar.gz, opencode, opencode.version,
+          # agent-browser, agent-browser.version, python3.tar.gz,
+          # python3.version.
+          mkdir -p "${GITHUB_WORKSPACE}/import-asset"
+          tar -czf "${GITHUB_WORKSPACE}/import-asset/rootfs+opencode+agent-browser+python3.tar.gz" \
+            -C /tmp/oagents-dl rootfs.tar.gz opencode opencode.version agent-browser agent-browser.version python3.tar.gz python3.version
+          cd "${GITHUB_WORKSPACE}/import-asset"
+          # Guard: persis 7 entri di root (sorted compare).
+          ENTRIES="$(tar -tzf rootfs+opencode+agent-browser+python3.tar.gz | sort)"
+          EXPECTED="$(printf 'agent-browser\nagent-browser.version\nopencode\nopencode.version\npython3.tar.gz\npython3.version\nrootfs.tar.gz\n')"
+          if [ "${ENTRIES}" != "${EXPECTED}" ]; then
+            echo "::error::Arsip impor 7-entri salah — isi: ${ENTRIES}"
+            exit 1
+          fi
+          echo "Isi arsip impor 7-entri:"
+          tar -tzf rootfs+opencode+agent-browser+python3.tar.gz
+          # Guard: magic gzip 1f8b.
+          head -c 2 rootfs+opencode+agent-browser+python3.tar.gz | od -An -tx1 | grep -q '1f 8b' \
+            || { echo "::error::Arsip impor 7-entri bukan gzip (magic != 1f8b)."; exit 1; }
+          # Guard ukuran isi (rootfs/opencode >=20MB, agent-browser >=15MB,
+          # python3.tar.gz >=40MB) — via tar -xzOf, tanpa ekstrak penuh.
+          MIN20=$((20 * 1024 * 1024)); MIN15=$((15 * 1024 * 1024)); MIN40=$((40 * 1024 * 1024))
+          for F in rootfs.tar.gz opencode; do
+            S=$(tar -xzOf rootfs+opencode+agent-browser+python3.tar.gz "${F}" | wc -c)
+            [ "${S}" -ge "${MIN20}" ] || { echo "::error::Entri ${F} terlalu kecil (${S}B < 20MB)."; exit 1; }
+          done
+          S=$(tar -xzOf rootfs+opencode+agent-browser+python3.tar.gz agent-browser | wc -c)
+          [ "${S}" -ge "${MIN15}" ] || { echo "::error::Entri agent-browser terlalu kecil (${S}B < 15MB)."; exit 1; }
+          S=$(tar -xzOf rootfs+opencode+agent-browser+python3.tar.gz python3.tar.gz | wc -c)
+          [ "${S}" -ge "${MIN40}" ] || { echo "::error::Entri python3.tar.gz terlalu kecil (${S}B < 40MB)."; exit 1; }
+          # Log hash semua sumber + hash arsip final.
+          ( cd /tmp/oagents-dl && sha256sum rootfs.tar.gz opencode opencode.version agent-browser agent-browser.version python3.tar.gz python3.version )
+          sha256sum rootfs+opencode+agent-browser+python3.tar.gz
+          echo "Arsip impor siap"
+
+      # ---- Upload arsip impor (3 arsip) untuk job publish (bundled) -------
+      - name: Upload arsip impor (3 arsip — 3-entri, 5-entri, 7-entri-isi)
         if: matrix.flavor == 'bundled'
         uses: actions/upload-artifact@v4
         with:
           name: release-import-paket
-          path: import-asset/rootfs+opencode.tar.gz
+          path: import-asset/*.tar.gz
           if-no-files-found: error
           retention-days: 7
 
@@ -364,8 +555,8 @@ jobs:
 
   # ---- Publish: satu job tunggal membuat GitHub Release -------------------
   # Matriks build jalan paralel; publish menunggu keduanya supaya kedua APK
-  # (lite + bundled) + arsip impor rootfs+opencode.tar.gz (bundled) masuk
-  # Release yang sama (satu tag).
+  # (lite + bundled) + AAB + 3 arsip impor (3-entri, 5-entri, 7-entri-isi,
+  # artifact release-import-paket) masuk Release yang sama (satu tag).
   publish:
     name: publish (GitHub Release)
     needs: release
@@ -386,7 +577,8 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Unduh arsip impor rootfs+opencode (bundled)
+      # ---- Arsip impor (3 arsip: 3-entri, 5-entri, 7-entri-isi) -----------
+      - name: Unduh arsip impor (3 arsip, bundled)
         uses: actions/download-artifact@v4
         with:
           pattern: release-import-paket
@@ -404,27 +596,31 @@ jobs:
           cp "${NOTES}" ./release_notes.md
           cat release_notes.md
 
-      # Arsip impor di-upload dari path file tunggal → upload-artifact v4
-      # menaruhnya di root artifact; normalisasi tetap dilakukan (pelajaran
-      # FIX F3: jangan percaya struktur nested) agar glob publish
-      # dist/rootfs+opencode.tar.gz pasti match dan nama aset di Release
-      # menjadi persis "rootfs+opencode.tar.gz".
-      - name: Normalisasi arsip impor di dist
+      # Normalisasi dist (pelajaran FIX F3: jangan percaya struktur nested)
+      # supaya nama aset di Release menjadi persis nama file. Loop 3 nama
+      # arsip impor EKSPLISIT: find lokasi nested + mv ke root dist.
+      - name: Normalisasi arsip impor di dist (3 nama eksplisit)
         run: |
-          FOUND="$(find dist -type f -name 'rootfs+opencode.tar.gz' | head -n1)"
-          if [ -z "${FOUND}" ]; then
-            echo "::error::Arsip impor rootfs+opencode.tar.gz tidak ada di dist (artifact release-import-paket)."
-            find dist -maxdepth 3 -type f || true
-            exit 1
-          fi
-          if [ "${FOUND}" != "dist/rootfs+opencode.tar.gz" ]; then
-            mv "${FOUND}" "dist/rootfs+opencode.tar.gz"
-          fi
-          ls -la dist/rootfs+opencode.tar.gz
-          sha256sum dist/rootfs+opencode.tar.gz
+          set -euo pipefail
+          ls -la dist || true
+          for N in 'rootfs+opencode.tar.gz' 'rootfs+opencode+agent-browser.tar.gz' 'rootfs+opencode+agent-browser+python3.tar.gz'; do
+            FOUND="$(find dist -type f -name "${N}" | head -n1)"
+            if [ -z "${FOUND}" ]; then
+              echo "::error::Arsip impor ${N} tidak ada di dist (artifact release-import-paket)."
+              find dist -maxdepth 3 -type f || true
+              exit 1
+            fi
+            if [ "${FOUND}" != "dist/${N}" ]; then
+              mv "${FOUND}" "dist/${N}"
+            fi
+          done
+          sha256sum dist/rootfs+opencode.tar.gz dist/rootfs+opencode+agent-browser.tar.gz dist/rootfs+opencode+agent-browser+python3.tar.gz
+          ls -la dist
 
       # ---- GitHub Release -------------------------------------------------
-      - name: Buat GitHub Release (APK lite+bundled + AAB + arsip impor + notes)
+      # Release kini 6 aset: 2 APK (lite, bundled), 1 AAB, 3 arsip impor
+      # (nama aset = persis nama file dist).
+      - name: Buat GitHub Release (APK lite+bundled + AAB + 3 arsip impor + notes)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
@@ -437,5 +633,7 @@ jobs:
             dist/OAgents-v*-bundled-arm64.apk
             dist/*.aab
             dist/rootfs+opencode.tar.gz
+            dist/rootfs+opencode+agent-browser.tar.gz
+            dist/rootfs+opencode+agent-browser+python3.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

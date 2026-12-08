@@ -478,4 +478,80 @@ void main() {
       await tester.pump();
     },
   );
+
+  // ----------------------------- versi komponen rootfs (kontrak baru)
+
+  testWidgets(
+    'rootfs dengan agentBrowserVersion + python3Version → baris kecil '
+    '"agent-browser … · python3 …" tampil di kartu lingkungan',
+    (tester) async {
+      final bridge = _FakeRuntimeBridge(
+        rootfs: const RootfsStatus(
+          installed: true,
+          version: '2.4.1',
+          sizeMB: 78,
+          ok: true,
+          agentBrowserVersion: '0.45.0',
+          python3Version: '3.12.16',
+        ),
+      );
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump();
+      // Baris status lama utuh, baris versi komponen menyusul di bawahnya.
+      expect(find.textContaining('Terpasang — opencode 2.4.1'), findsOneWidget);
+      expect(find.textContaining('agent-browser 0.45.0'), findsOneWidget);
+      expect(find.textContaining('python3 3.12.16'), findsOneWidget);
+      // Gabungan satu baris gaya konsisten (pemisah " · ").
+      expect(
+        find.textContaining('agent-browser 0.45.0 · python3 3.12.16'),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'rootfs hanya agentBrowserVersion → hanya komponen itu tampil '
+    '(python3 tidak dirender teksnya)',
+    (tester) async {
+      final bridge = _FakeRuntimeBridge(
+        rootfs: const RootfsStatus(
+          installed: true,
+          version: '2.4.1',
+          sizeMB: 78,
+          ok: true,
+          agentBrowserVersion: '0.45.0',
+        ),
+      );
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump();
+      expect(find.textContaining('agent-browser 0.45.0'), findsOneWidget);
+      expect(find.textContaining('python3'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'rootfs tanpa kedua field versi (Kotlin lama) → tanpa baris versi '
+    '(perilaku lama tidak berubah)',
+    (tester) async {
+      final bridge = _FakeRuntimeBridge(
+        rootfs: const RootfsStatus(
+          installed: true,
+          version: '2.4.1',
+          sizeMB: 78,
+          ok: true,
+        ),
+      );
+      await tester.pumpWidget(_app(bridge));
+      await tester.pump();
+      expect(find.textContaining('Terpasang — opencode 2.4.1'), findsOneWidget);
+      expect(find.textContaining('agent-browser'), findsNothing);
+      expect(find.textContaining('python3'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
 }

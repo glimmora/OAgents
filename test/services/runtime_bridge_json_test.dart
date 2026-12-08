@@ -109,6 +109,67 @@ void main() {
     });
   });
 
+  group('rootfsStatus — key versi komponen opsional (kontrak baru)', () {
+    test('(a) kedua key ada → RootfsStatus membawa keduanya', () async {
+      _mockRuntime([
+        (
+          'rootfsStatus',
+          () => <String, dynamic>{
+                'installed': true,
+                'version': '2.4.1',
+                'sizeMB': 78.5,
+                'ok': true,
+                'agentBrowserVersion': '0.45.0',
+                'python3Version': '3.12.16',
+              }
+        ),
+      ]);
+      final s = await bridge.rootfsStatus();
+      expect(s.installed, isTrue);
+      expect(s.agentBrowserVersion, '0.45.0');
+      expect(s.python3Version, '3.12.16');
+    });
+
+    test('(b) hanya satu key → field lain null (absent), bukan kosong',
+        () async {
+      _mockRuntime([
+        (
+          'rootfsStatus',
+          () => <String, dynamic>{
+                'installed': true,
+                'version': '2.4.1',
+                'sizeMB': 78.5,
+                'ok': true,
+                'agentBrowserVersion': '0.45.0',
+              }
+        ),
+      ]);
+      final s = await bridge.rootfsStatus();
+      expect(s.agentBrowserVersion, '0.45.0');
+      expect(s.python3Version, isNull);
+    });
+
+    test('(c) tanpa kedua key (Kotlin lama) → keduanya null, data intak',
+        () async {
+      _mockRuntime([
+        (
+          'rootfsStatus',
+          () => <String, dynamic>{
+                'installed': true,
+                'version': '2.4.1',
+                'sizeMB': 78.5,
+                'ok': true,
+              }
+        ),
+      ]);
+      final s = await bridge.rootfsStatus();
+      expect(s.agentBrowserVersion, isNull);
+      expect(s.python3Version, isNull);
+      expect(s.version, '2.4.1');
+      expect(s.sizeMB, 78.5);
+    });
+  });
+
   group('serverStatus — toleran terhadap bentuk hasil', () {
     test('(a) hasil Map → ServerStatus running lengkap', () async {
       _mockRuntime([

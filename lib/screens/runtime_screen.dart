@@ -196,6 +196,35 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     return '—';
   }
 
+  /// Baris versi komponen rootfs (opsional): "agent-browser 0.45.0 ·
+  /// python3 3.12.16" — hanya komponen yang Kotlin kirim versinya; null
+  /// bila keduanya absent (perilaku lama, tidak ada baris ekstra).
+  String? _rootfsComponentsLabel(RootfsStatus rootfs) {
+    final ab = rootfs.agentBrowserVersion;
+    final py = rootfs.python3Version;
+    final hasAb = ab != null && ab.isNotEmpty;
+    final hasPy = py != null && py.isNotEmpty;
+    if (!hasAb && !hasPy) return null;
+    return [
+      if (hasAb) 'agent-browser $ab',
+      if (hasPy) 'python3 $py',
+    ].join(' · ');
+  }
+
+  /// Baris info kartu lingkungan: status lama (Terpasang/Bundel siap) +
+  /// baris versi komponen kecil di bawahnya (dipisah newline) bila ada;
+  /// tanpa versi → teks persis seperti sebelumnya (perilaku lama utuh).
+  String? _rootfsInfoLabel(RootfsStatus rootfs) {
+    final base = rootfs.installed
+        ? 'Terpasang — opencode ${rootfs.version.isEmpty ? '—' : rootfs.version} · ${_rootfsSizeLabel(rootfs)}'
+        : rootfs.bundled
+            ? 'Bundel siap — memasang otomatis saat app dibuka.'
+            : null;
+    final components = _rootfsComponentsLabel(rootfs);
+    if (components == null) return base;
+    return base == null ? components : '$base\n$components';
+  }
+
   /// Baris angka manusiawi dari event unduh: "12,4 MB / 73,2 MB (1,8 MB/s)".
   /// Getter model (downloadedText/totalText/speedText) bila Kotlin baru
   /// mengirim byte; fallback parse string detail lama ("rootfs 45%" /
@@ -475,13 +504,7 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
           // tidak tampil dobel 100% setelah selesai.
           StatusCard(
             title: 'Lingkungan rootfs',
-            info: rootfs == null
-                ? null
-                : rootfs.installed
-                    ? 'Terpasang — opencode ${rootfs.version.isEmpty ? '—' : rootfs.version} · ${_rootfsSizeLabel(rootfs)}'
-                    : rootfs.bundled
-                        ? 'Bundel siap — memasang otomatis saat app dibuka.'
-                        : null,
+            info: rootfs == null ? null : _rootfsInfoLabel(rootfs),
             detail: rootfs == null
                 ? 'Memeriksa status pemasangan…'
                 : rootfs.installed

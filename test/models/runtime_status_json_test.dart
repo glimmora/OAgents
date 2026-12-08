@@ -418,4 +418,63 @@ void main() {
       expect(stageLabel(RuntimeStage.error), 'Galat');
     });
   });
+
+  group('RootfsStatus.fromJson — versi komponen opsional (kontrak baru)', () {
+    test('kedua key ada → agentBrowserVersion & python3Version terbaca', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': true,
+        'version': '2.4.1',
+        'sizeMB': 78.5,
+        'ok': true,
+        'agentBrowserVersion': '0.45.0',
+        'python3Version': '3.12.16',
+      });
+      expect(s.agentBrowserVersion, '0.45.0');
+      expect(s.python3Version, '3.12.16');
+    });
+
+    test('hanya satu key ada → field lain null, bukan string kosong', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': true,
+        'ok': true,
+        'python3Version': '3.12.16',
+      });
+      expect(s.python3Version, '3.12.16');
+      expect(s.agentBrowserVersion, isNull);
+    });
+
+    test(
+        'kedua key absent (Kotlin lama / belum terpasang) → null, '
+        'perilaku lama utuh', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'installed': true,
+        'version': '2.4.1',
+        'sizeMB': 73.2,
+        'ok': true,
+      });
+      expect(s.agentBrowserVersion, isNull);
+      expect(s.python3Version, isNull);
+      expect(s.installed, isTrue);
+      expect(s.version, '2.4.1');
+    });
+
+    test('nilai longgar (angka) → di-map ke string, bukan lempar', () {
+      final s = RootfsStatus.fromJson(<String, dynamic>{
+        'ok': true,
+        'agentBrowserVersion': 45,
+        'python3Version': 3.12,
+      });
+      expect(s.agentBrowserVersion, '45');
+      expect(s.python3Version, '3.12');
+    });
+
+    test('string JSON (jalur _ensureMap) → kedua key ikut terparse', () {
+      final map = jsonDecode('{"installed":true,"ok":true,'
+              '"agentBrowserVersion":"0.45.0","python3Version":"3.12.16"}')
+          as Map<String, dynamic>;
+      final s = RootfsStatus.fromJson(map);
+      expect(s.agentBrowserVersion, '0.45.0');
+      expect(s.python3Version, '3.12.16');
+    });
+  });
 }

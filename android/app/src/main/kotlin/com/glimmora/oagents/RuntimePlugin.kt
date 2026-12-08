@@ -365,6 +365,10 @@ class RuntimePlugin(private val context: Context) {
     // opencodeSizeBytes = ukuran biner opencode bila ada (0 bila tidak).
     // bundled = KEDUA asset rootfs+opencode tersedia di APK (flavour
     // bundled; false di lite) — UI bisa menampilkan "offline-ready".
+    // agentBrowserVersion / python3Version = key String OPSIONAL — dikirim
+    // HANYA bila marker versinya ada di rootfs (kontrak Dart RootfsStatus:
+    // agentBrowserVersion/python3Version bertipe String?, absent bila
+    // komponen tidak terpasang atau Kotlin versi lama).
     private fun rootfsStatus(): JSONObject = try {
         val rootfs = File(context.filesDir, ROOTFS_DIR_NAME)
         val opencode = File(rootfs, OPENCODE_RELATIVE_PATH)
@@ -372,7 +376,7 @@ class RuntimePlugin(private val context: Context) {
         val installed = opencode.exists() && opencode.canExecute() && rootfs.isDirectory
         val version = if (versionFile.isFile) versionFile.readText().trim() else ""
         val sizeBytes = if (rootfs.isDirectory) dirSize(rootfs) else 0L
-        JSONObject()
+        val status = JSONObject()
             .put("installed", installed)
             .put("bundled", isBundledAvailable())
             .put("version", version)
@@ -380,6 +384,19 @@ class RuntimePlugin(private val context: Context) {
             .put("sizeBytes", sizeBytes)
             .put("opencodeSizeBytes", if (opencode.isFile) opencode.length() else 0L)
             .put("ok", installed)
+        // Versi komponen opsional: key tidak dikirim (absent) bila filenya
+        // tidak ada atau isinya kosong — persis kontrak String? di Dart.
+        val agentBrowserVersionFile = File(rootfs, "agent-browser.version")
+        if (agentBrowserVersionFile.isFile) {
+            val agentBrowserVersion = agentBrowserVersionFile.readText().trim()
+            if (agentBrowserVersion.isNotEmpty()) status.put("agentBrowserVersion", agentBrowserVersion)
+        }
+        val python3VersionFile = File(rootfs, "python3.version")
+        if (python3VersionFile.isFile) {
+            val python3Version = python3VersionFile.readText().trim()
+            if (python3Version.isNotEmpty()) status.put("python3Version", python3Version)
+        }
+        status
     } catch (t: Throwable) {
         okError(t)
     }
@@ -578,13 +595,28 @@ class RuntimePlugin(private val context: Context) {
     //   opencode         → biner (dipasang ke rootfs/bin/opencode + chmod,
     //                      idiom jalur bundled/download).
     //   opencode.version → versi opencode (marker versi di rootfs ikut).
+    // Entri OPSIONAL baru (arsip tanpa semuanya tetap valid — backward-compat
+    // format 3-entri; entri tak dikenal diabaikan seperti sekarang):
+    //   agent-browser         → biner WAJIB ELF (magic 7f 45 4c 46, else
+    //                           IOException) → rootfs/bin/agent-browser +
+    //                           chmod (idiom opencode).
+    //   agent-browser.version → teks versi → rootfs/agent-browser.version.
+    //   python3.tar.gz        → tar gzip dengan entri di ROOT: bin/, lib/,
+    //                           include/, share/ (repack PBS, prefix python/
+    //                           dilepas CI) → disalin ke cacheDir temp lalu
+    //                           extractTarAuto (reuse — magic gzip ditangani)
+    //                           ke rootfs/usr/local; sanity WAJIB
+    //                           usr/local/bin/python3 ada & executable.
+    //   python3.version       → teks versi → rootfs/python3.version.
     // Parser arsip luar SATU-PASS memakai ulang primitif parser existing
     // (readFully/skipFully/trimString/…); isi rootfs diekstrak lewat
     // extractTarAuto TANPA mengubah perilakunya (magic bytes gzip).
     // Progress: stage "importing" (salinan entri 0-50) → "extracting"
     // (0-100, persis jalur install) → "installing" (0-100).
-    // Balasan: {ok, stage, detail:"rootfs <versi> terpasang (impor)"} —
-    // kegagalan {ok:false, error} seperti installRootfs (kontrak bridge).
+    // Balasan: {ok, stage, detail:"rootfs <versi> terpasang (impor[;
+    // agent-browser <v>][; python3 <v>])"} — hanya komponen yang benar-benar
+    // terpasang yang disebut — kegagalan {ok:false, error} seperti
+    // installRootfs (kontrak bridge).
     private fun importBundle(arg: Any?, result: MethodChannel.Result) {
         try {
             val args = toJsonObject(arg)
@@ -610,6 +642,8 @@ class RuntimePlugin(private val context: Context) {
 
             var tempRootfsTar: File? = null
             var tempOpencode: File? = null
+            var tempAgentBrowser: File? = null
+            var tempPython3: File? = null
             try {
                 // Arsip luar: gzip (magic 1f 8b, reuse isGzipFile) atau tar plain.
                 val input: java.io.InputStream =
@@ -624,6 +658,10 @@ class RuntimePlugin(private val context: Context) {
                     var rootfsExtracted = false
                     var opencodeTemp: File? = null
                     var versionText = ""
+                    var agentBrowserTemp: File? = null
+                    var agentBrowserVersionText: String? = null
+                    var python3Temp: File? = null
+                    var python3VersionText: String? = null
                     while (true) {
                         val n = readFully(gz, header)
                         if (n < 512) break // EOF
@@ -721,6 +759,35 @@ class RuntimePlugin(private val context: Context) {
                                 versionText = readEntryText(gz, size, entry)
                                 handled = true
                             }
+                            "agent-browser" -> {
+                                val temp = File(cache, "agentbrowser-import.bin")
+                                tempAgentBrowser = temp
+                                copyEntryWithProgress(gz, size, temp, "agent-browser", 50, 20, null)
+                                // Guard magic bytes ELF (7f 45 4c 46) — gagal
+                                // CEPAT setelah salinan, sebelum menyentuh
+                                // rootfs (idiom guard SHA rootfs yang dicek
+                                // tepat setelah copyEntryWithProgress).
+                                if (!isElfFile(temp)) {
+                                    throw IOException("agent-browser dalam paket impor bukan ELF")
+                                }
+                                agentBrowserTemp = temp
+                                handled = true
+                            }
+                            "agent-browser.version" -> {
+                                agentBrowserVersionText = readEntryText(gz, size, entry)
+                                handled = true
+                            }
+                            "python3.tar.gz" -> {
+                                val temp = File(cache, "python3-import.tar.gz")
+                                tempPython3 = temp
+                                copyEntryWithProgress(gz, size, temp, "python3.tar.gz", 70, 20, null)
+                                python3Temp = temp
+                                handled = true
+                            }
+                            "python3.version" -> {
+                                python3VersionText = readEntryText(gz, size, entry)
+                                handled = true
+                            }
                             else -> skipFully(gz, pad512(size)) // entri tak dikenal
                         }
                         if (handled) skipFully(gz, pad512(size) - size)
@@ -738,6 +805,10 @@ class RuntimePlugin(private val context: Context) {
                     if (version.isEmpty()) {
                         throw IOException("paket impor tidak berisi opencode.version")
                     }
+                    // Versi komponen opsional (kosong/absen → marker tidak
+                    // ditulis, komponen tidak disebut di detail balasan).
+                    val agentBrowserVersion = agentBrowserVersionText?.trim().orEmpty()
+                    val python3Version = python3VersionText?.trim().orEmpty()
 
                     // --- pasang biner opencode: idiom jalur bundled/download ---
                     emitProgress(
@@ -764,22 +835,95 @@ class RuntimePlugin(private val context: Context) {
                     // bundled/download (dibaca rootfsStatus untuk detail).
                     File(rootfs, "opencode.version").writeText(version)
 
+                    // --- komponen OPSIONAL agent-browser: biner ELF →
+                    // rootfs/bin/agent-browser + chmod (idiom opencode).
+                    val abTemp = agentBrowserTemp
+                    if (abTemp != null) {
+                        emitProgress(
+                            "installing", 0,
+                            "memasang biner agent-browser (${formatBytes(abTemp.length())})",
+                        )
+                        val agentBrowser = File(binDir, "agent-browser")
+                        abTemp.copyTo(agentBrowser, overwrite = true)
+                        if (!agentBrowser.setExecutable(true, false)) {
+                            Log.w(TAG, "chmod +x gagal untuk ${agentBrowser.path}")
+                        }
+                    }
+
+                    // --- komponen OPSIONAL python3: tar.gz berisi entri ROOT
+                    // (bin/, lib/, include/, share/) → extractTarAuto (reuse;
+                    // magic gzip ditangani otomatis) ke rootfs/usr/local —
+                    // prefix python/ sudah dilepas di CI → usr/local/bin/python3.
+                    val pyTemp = python3Temp
+                    if (pyTemp != null) {
+                        emitProgress(
+                            "extracting", 0,
+                            "mengekstrak python3 (${formatBytes(pyTemp.length())})",
+                        )
+                        val usrLocal = File(rootfs, "usr/local")
+                        extractTarAuto(pyTemp, usrLocal) { pct, extractedBytes ->
+                            emitProgress(
+                                "extracting", pct,
+                                "ekstraksi python3: ${formatBytes(extractedBytes)} terekstrak",
+                                extractedBytes, null, null,
+                            )
+                        }
+                        val python3 = File(usrLocal, "bin/python3")
+                        if (!python3.setExecutable(true, false)) {
+                            Log.w(TAG, "chmod +x gagal untuk ${python3.path}")
+                        }
+                        // Sanity WAJIB: python3 harus ada & executable setelah
+                        // ekstrak (tar lama tidak membawa mode file).
+                        if (!python3.isFile || !python3.canExecute()) {
+                            throw IOException(
+                                "python3 tidak ditemukan setelah ekstrak (usr/local/bin/python3)",
+                            )
+                        }
+                    }
+
+                    // Marker versi komponen opsional — ditulis HANYA bila
+                    // entrinya ada di paket; rootfsStatus mengirim key-nya
+                    // hanya bila file ini ada & tidak kosong.
+                    if (agentBrowserVersion.isNotEmpty()) {
+                        File(rootfs, "agent-browser.version").writeText(agentBrowserVersion)
+                    }
+                    if (python3Version.isNotEmpty()) {
+                        File(rootfs, "python3.version").writeText(python3Version)
+                    }
+
                     val finalSizeBytes = dirSize(rootfs)
                     emitProgress(
                         "installing", 100,
                         "rootfs siap: ${formatBytes(finalSizeBytes)} (${finalSizeBytes} B)",
                     )
+                    // Detail gabungan versi komponen yang benar-benar
+                    // terpasang — komponen yang tidak ada tidak disebut
+                    // (arsip 3-entri tetap persis format detail lama).
+                    val detailParts = mutableListOf<String>()
+                    if (agentBrowserTemp != null && agentBrowserVersion.isNotEmpty()) {
+                        detailParts.add("agent-browser $agentBrowserVersion")
+                    }
+                    if (python3Temp != null && python3Version.isNotEmpty()) {
+                        detailParts.add("python3 $python3Version")
+                    }
+                    val detail = if (detailParts.isEmpty()) {
+                        "rootfs ${version} terpasang (impor)"
+                    } else {
+                        "rootfs ${version} terpasang (impor; ${detailParts.joinToString("; ")})"
+                    }
                     result.successJson(
                         JSONObject()
                             .put("ok", true)
                             .put("stage", "installing")
-                            .put("detail", "rootfs ${version} terpasang (impor)"),
+                            .put("detail", detail),
                     )
                 }
             } finally {
                 // Berkas sementara di cache dibersihkan apa pun hasilnya.
                 tempRootfsTar?.delete()
                 tempOpencode?.delete()
+                tempAgentBrowser?.delete()
+                tempPython3?.delete()
             }
         } catch (t: Throwable) {
             Log.e(TAG, "importBundle gagal", t)
@@ -1204,6 +1348,18 @@ class RuntimePlugin(private val context: Context) {
         input.read(magic) == 2 &&
             (magic[0].toInt() and 0xFF) == 0x1f &&
             (magic[1].toInt() and 0xFF) == 0x8b
+    }
+
+    /** Deteksi magic bytes ELF (7f 45 4c 46) — biner agent-browser dalam
+     *  paket impor wajib ELF; mask 0xFF dulu sebandingkan (idiom isGzipFile,
+     *  byte Java/Kotlin signed). */
+    private fun isElfFile(file: File): Boolean = file.inputStream().use { input ->
+        val magic = ByteArray(4)
+        input.read(magic) == 4 &&
+            (magic[0].toInt() and 0xFF) == 0x7f &&
+            (magic[1].toInt() and 0xFF) == 0x45 && // 'E'
+            (magic[2].toInt() and 0xFF) == 0x4c && // 'L'
+            (magic[3].toInt() and 0xFF) == 0x46 // 'F'
     }
 
     /** SHA256 file sebagai hex — dipakai verifikasi rootfs unduhan. */

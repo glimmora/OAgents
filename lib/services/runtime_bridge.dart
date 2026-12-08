@@ -31,6 +31,10 @@ class RuntimeBridge {
   // ---------------------------------------------------------------- status
 
   /// `rootfsStatus` — cek rootfs + biner opencode terpasang.
+  ///
+  /// Seluruh map native diteruskan utuh ke [RootfsStatus.fromJson] — key
+  /// opsional `agentBrowserVersion` / `python3Version` (String, absent bila
+  /// komponen tidak terpasang) ikut terbawa tanpa mapping manual.
   Future<RootfsStatus> rootfsStatus() async {
     final raw = await _invoke('rootfsStatus');
     return RootfsStatus.fromJson(_ensureMap(raw));

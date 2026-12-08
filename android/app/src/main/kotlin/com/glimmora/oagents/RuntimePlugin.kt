@@ -373,7 +373,24 @@ class RuntimePlugin(private val context: Context) {
         val rootfs = File(context.filesDir, ROOTFS_DIR_NAME)
         val opencode = File(rootfs, OPENCODE_RELATIVE_PATH)
         val versionFile = File(rootfs, "opencode.version")
-        val installed = opencode.exists() && opencode.canExecute() && rootfs.isDirectory
+        val agentBrowserVersionFile = File(rootfs, "agent-browser.version")
+        val python3VersionFile = File(rootfs, "python3.version")
+        // Komponen-aware: marker versi menentukan apakah komponen WAJIB utuh.
+        // python3.version ada → usr/local/bin/python3 harus ada & executable
+        // (canExecute menyelesaikan symlink python3 → python3.12);
+        // agent-browser.version ada → bin/agent-browser harus ada & executable.
+        // Tanpa marker komponen diabaikan (rootfs lite / arsip 3-entri tetap
+        // installed). installed=false membuat UI menawarkan impor ulang —
+        // rootfs setengah jadi tidak lagi dianggap "terpasang".
+        var installed = opencode.exists() && opencode.canExecute() && rootfs.isDirectory
+        if (installed && python3VersionFile.isFile) {
+            val python3 = File(rootfs, "usr/local/bin/python3")
+            installed = python3.exists() && python3.canExecute()
+        }
+        if (installed && agentBrowserVersionFile.isFile) {
+            val agentBrowser = File(rootfs, "bin/agent-browser")
+            installed = agentBrowser.exists() && agentBrowser.canExecute()
+        }
         val version = if (versionFile.isFile) versionFile.readText().trim() else ""
         val sizeBytes = if (rootfs.isDirectory) dirSize(rootfs) else 0L
         val status = JSONObject()
@@ -386,12 +403,10 @@ class RuntimePlugin(private val context: Context) {
             .put("ok", installed)
         // Versi komponen opsional: key tidak dikirim (absent) bila filenya
         // tidak ada atau isinya kosong — persis kontrak String? di Dart.
-        val agentBrowserVersionFile = File(rootfs, "agent-browser.version")
         if (agentBrowserVersionFile.isFile) {
             val agentBrowserVersion = agentBrowserVersionFile.readText().trim()
             if (agentBrowserVersion.isNotEmpty()) status.put("agentBrowserVersion", agentBrowserVersion)
         }
-        val python3VersionFile = File(rootfs, "python3.version")
         if (python3VersionFile.isFile) {
             val python3Version = python3VersionFile.readText().trim()
             if (python3Version.isNotEmpty()) status.put("python3Version", python3Version)
@@ -1281,9 +1296,14 @@ class RuntimePlugin(private val context: Context) {
                 val type2 = header[156].toInt() and 0xFF
                 val prefix2 = trimString(header, 345, 155)
                 val fsize = if (size2.isEmpty()) 0L else parseOctalSafe(size2)
+                // Mode (offset 100-107, oktal) + linkname (offset 157-256)
+                // dibaca dari header entri asli — dipakai extractEntry untuk
+                // pemulihan izin POSIX / target symlink & hardlink.
+                val mode2 = parseTarMode(trimString(header, 100, 8))
+                val link2 = trimString(header, 157, 100)
                 val finalName = if (prefix2.isNotEmpty()) "$prefix2/$name" else name
                 if (finalName.isNotEmpty()) {
-                    extractEntry(gz, File(destDir, sanitize(finalName)), fsize, type2)
+                    extractEntry(gz, destDir, File(destDir, sanitize(finalName)), fsize, type2, mode2, link2)
                     // padding hanya untuk file biasa — tipe lain sudah di-skip
                     // penuh (data+padding) di dalam extractEntry.
                     if (type2.isRegularFileFlag()) skipFully(gz, pad512(fsize) - fsize)
@@ -1291,9 +1311,13 @@ class RuntimePlugin(private val context: Context) {
                 bytesRead += pad512(fsize)
                 if (type2.isRegularFileFlag()) extractedBytes += fsize
             } else {
+                // Mode (offset 100-107, oktal) + linkname (offset 157-256):
+                // masukan pemulihan izin / symlink / hardlink di extractEntry.
+                val mode = parseTarMode(trimString(header, 100, 8))
+                val linkname = trimString(header, 157, 100)
                 val finalName = if (prefix.isNotEmpty()) "$prefix/$name" else name
                 if (finalName.isNotEmpty()) {
-                    extractEntry(gz, File(destDir, sanitize(finalName)), size, typeFlag)
+                    extractEntry(gz, destDir, File(destDir, sanitize(finalName)), size, typeFlag, mode, linkname)
                     // FIX: padding data dipindai eksplisit — dulu header berikut
                     // terbaca dari tengah padding bila size % 512 != 0.
                     // Tipe non-file sudah di-skip penuh di dalam extractEntry.
@@ -1312,7 +1336,30 @@ class RuntimePlugin(private val context: Context) {
     /** File biasa di tar modern: '0' (48) / NUL (0) / '7' kontinu. */
     private fun Int.isRegularFileFlag(): Boolean = this == 48 || this == 0 || this == 7
 
-    private fun extractEntry(gz: java.io.InputStream, outFile: File, size: Long, typeFlag: Int) {
+    /** Mode tar header (oktal, offset 100) → Int. Kosong → 0644 (rw-r--r--). */
+    private fun parseTarMode(modeStr: String): Int =
+        if (modeStr.isEmpty()) 0b110100100 else parseOctalSafe(modeStr).toInt()
+
+    /**
+     * Ekstraksi satu entri tar ke outFile. Typeflag ditangani:
+     *  '5' direktori (mkdirs), '0'/NUL/'7' file biasa (tulis + pulihkan izin),
+     *  '2' symlink (createSymbolicLink — target ditulis APA ADANYA sehingga
+     *      "python3.12" relatif tetap relatif di dalam tree; ext4 app data
+     *      mendukung symlink), '1' hardlink (createLink ke linkname yang
+     *      di-resolve relatif destDir; gagal → salin isi file sumber),
+     *  '3'/'4'/'6' char/block/fifo → Log.w + skip (tidak dibuat di app data).
+     * Kegagalan symlink/hardlink/izin TIDAK melempar — impor dilanjutkan
+     * (entri gagal dicatat Log.w, guard importBundle yang memutuskan).
+     */
+    private fun extractEntry(
+        gz: java.io.InputStream,
+        destDir: File,
+        outFile: File,
+        size: Long,
+        typeFlag: Int,
+        mode: Int,
+        linkname: String,
+    ) {
         if (typeFlag == 53) { // '5' directory
             outFile.mkdirs()
             return
@@ -1330,10 +1377,102 @@ class RuntimePlugin(private val context: Context) {
                     remaining -= n
                 }
             }
+            // Pulihkan izin dari mode header — dulu semua file diekstrak 644
+            // sehingga 803 executable rootfs (sh/apt/dpkg) jadi non-exec.
+            applyTarPermissions(outFile, mode)
             return
         }
-        // symlink ('2'), hardlink ('1'), fifo, dsb: skip data
+        if (typeFlag == 50) { // '2' symlink — python3 → python3.12 dll
+            outFile.parentFile?.mkdirs()
+            var target = linkname
+            if (target.isEmpty() && size > 0) {
+                // Varian GNU lama: target ada di payload entri, bukan header.
+                val buf = ByteArray(size.toInt())
+                val n = readFully(gz, buf)
+                if (n > 0) target = trimZero(buf.copyOf(n))
+                skipFully(gz, pad512(size) - size)
+            } else {
+                skipFully(gz, pad512(size))
+            }
+            if (target.isEmpty()) {
+                Log.w(TAG, "symlink tanpa target: ${outFile.path}")
+                return
+            }
+            try {
+                java.nio.file.Files.createSymbolicLink(
+                    outFile.toPath(),
+                    File(target).toPath(),
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "symlink gagal ${outFile.path} -> $target: ${t.message}")
+            }
+            return
+        }
+        if (typeFlag == 49) { // '1' hardlink — linkname relatif terhadap destDir
+            outFile.parentFile?.mkdirs()
+            if (linkname.isNotEmpty()) {
+                val src = File(destDir, sanitize(linkname))
+                if (src.isFile) {
+                    try {
+                        java.nio.file.Files.createLink(outFile.toPath(), src.toPath())
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "hardlink gagal ${outFile.path} -> ${src.path}: ${t.message}")
+                        try {
+                            // Fallback: salin isi file sumber bila ada —
+                            // hasil ekstraksi tetap benar walau bukan link.
+                            java.nio.file.Files.copy(
+                                src.toPath(),
+                                outFile.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            )
+                        } catch (t2: Throwable) {
+                            Log.w(TAG, "salin isi hardlink gagal ${outFile.path}: ${t2.message}")
+                        }
+                    }
+                } else {
+                    Log.w(TAG, "hardlink tanpa sumber: ${outFile.path} -> ${src.path}")
+                }
+            } else {
+                Log.w(TAG, "hardlink tanpa linkname: ${outFile.path}")
+            }
+            // fall-through ke skip di bawah — hardlink umumnya size 0; bila
+            // ada payload (tar aneh) tetap dilewati agar parser sinkron.
+        } else if (typeFlag == 51 || typeFlag == 52 || typeFlag == 54) {
+            // '3' char device, '4' block device, '6' fifo — tidak dibuat di
+            // app data Android.
+            Log.w(TAG, "entri tar tipe $typeFlag dilewati: ${outFile.path}")
+        }
         skipFully(gz, pad512(size))
+    }
+
+    /** Pulihkan izin POSIX file biasa dari mode tar: readable SEMUA + writable
+     *  OWNER; executable SEMUA bila mode punya bit exec (mode & 0111 != 0).
+     *  Primer Files.setPosixFilePermissions — gagal (FS tanpa POSIX dll) →
+     *  fallback File API setReadable/setWritable/setExecutable. */
+    private fun applyTarPermissions(outFile: File, mode: Int) {
+        val exec = (mode and 0b001001001) != 0 // 0111 oktal
+        val perms = java.util.EnumSet.of(
+            java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+            java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+            java.nio.file.attribute.PosixFilePermission.GROUP_READ,
+            java.nio.file.attribute.PosixFilePermission.OTHERS_READ,
+        )
+        if (exec) perms.addAll(
+            listOf(
+                java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE,
+                java.nio.file.attribute.PosixFilePermission.GROUP_EXECUTE,
+                java.nio.file.attribute.PosixFilePermission.OTHERS_EXECUTE,
+            ),
+        )
+        try {
+            java.nio.file.Files.setPosixFilePermissions(outFile.toPath(), perms)
+        } catch (t: Throwable) {
+            outFile.setReadable(true, false)
+            outFile.setWritable(true, true)
+            if (exec && !outFile.setExecutable(true, false)) {
+                Log.w(TAG, "chmod +x gagal untuk ${outFile.path}")
+            }
+        }
     }
 
     private fun pad512(size: Long): Long = if (size == 0L) 0L else ((size + 511) / 512) * 512

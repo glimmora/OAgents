@@ -56,7 +56,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            clang build-essential pkg-config make git
+            clang build-essential pkg-config make git libc6-dev
 
       - name: Checkout samba (untuk talloc statis)
         uses: actions/checkout@v4
@@ -82,17 +82,81 @@ jobs:
           mkdir -p /tmp/fakepc
           printf 'Name: talloc\nDescription: static\nVersion: 2.4.3\nLibs:\nCflags: -I%s/samba-src/lib/talloc\n' "$GITHUB_WORKSPACE" > /tmp/fakepc/talloc.pc
           # 3) proot: tanpa extension python (libpython tidak ada di Android)
-          #    dan tanpa care.
+          #    dan tanpa care. LDFLAGS "-static": biner STATIS penuh —
+          #    libproot.so dinamis glibc gagal execve ENOENT di Android
+          #    (PT_INTERP /lib/ld-linux-aarch64.so.1 tidak ada).
           make -C ../../proot-src/src clean >/dev/null 2>&1 || true
           cd "$GITHUB_WORKSPACE/proot-src/src"
-          PKG_CONFIG_PATH=/tmp/fakepc LDFLAGS="/tmp/libtallocfull.a" \
+          PKG_CONFIG_PATH=/tmp/fakepc LDFLAGS="/tmp/libtallocfull.a -static" \
             WITHOUT_PYTHON=1 CARE=false CC=clang make -C . proot
           file proot
-          readelf -d proot | grep NEEDED
-          # Pastikan TIDAK ada NEEDED libtalloc/libpython (hanya libc).
-          if readelf -d proot | grep -E 'libtalloc|libpython'; then
-            echo "ERROR: proot masih butuh lib non-Android"; exit 1
-          fi
+
+      # Guard ELF pasca-build (readelf-free, scan struct via python3):
+      # ELF64 aarch64 (machine 183) DAN TANPA PT_INTERP (tipe 3 — butuh
+      # /lib/ld-linux-aarch64.so.1 yang tidak ada di Android → execve
+      # ENOENT) DAN TANPA DT_NEEDED di .dynamic (via PT_DYNAMIC sederhana).
+      # Gagal → job gagal dengan pesan "::error::proot masih dinamis".
+      - name: Guard ELF statis (aarch64, tanpa PT_INTERP/DT_NEEDED)
+        run: |
+          python3 - <<'PY'
+          import struct, sys
+
+          path = "proot-src/src/proot"
+          with open(path, "rb") as f:
+              data = f.read()
+
+          if data[:4] != b"\x7fELF":
+              print("::error::proot bukan ELF:", path)
+              sys.exit(1)
+          if data[4] != 2:  # EI_CLASS = ELF64
+              print("::error::proot bukan ELF64")
+              sys.exit(1)
+
+          # Elf64_Ehdr: e_type@16, e_machine@18, ..., e_phoff@32, e_phnum@56
+          e_machine = struct.unpack_from("<H", data, 18)[0]
+          if e_machine != 183:  # EM_AARCH64
+              print(f"::error::e_machine {e_machine} != 183 (EM_AARCH64)")
+              sys.exit(1)
+
+          (_e_type, _e_machine, _e_version, _e_entry, e_phoff, _e_shoff,
+           _e_flags, _e_ehsize, e_phentsize, e_phnum) = struct.unpack_from(
+              "<HHIQQQIHHH", data, 16)
+
+          has_interp = False
+          dyn_off = dyn_size = None
+          for i in range(e_phnum):
+              p_type, _p_flags, p_offset, _p_vaddr, _p_paddr, p_filesz, \
+                  _p_memsz, _p_align = struct.unpack_from(
+                  "<IIQQQQQQ", data, e_phoff + i * e_phentsize)
+              if p_type == 3:  # PT_INTERP → dinamis
+                  has_interp = True
+              elif p_type == 2:  # PT_DYNAMIC
+                  dyn_off, dyn_size = p_offset, p_filesz
+
+          if has_interp:
+              print("::error::proot masih dinamis — PT_INTERP ada "
+                    "(LDFLAGS -static tidak efektif)")
+              sys.exit(1)
+
+          # DT_NEEDED (d_tag == 1) di .dynamic bila PT_DYNAMIC ada.
+          has_needed = False
+          if dyn_off is not None:
+              off, end = dyn_off, dyn_off + dyn_size
+              while off + 16 <= end:
+                  d_tag, _d_val = struct.unpack_from("<QQ", data, off)
+                  if d_tag == 0:  # DT_NULL — akhir
+                      break
+                  if d_tag == 1:  # DT_NEEDED
+                      has_needed = True
+                      break
+                  off += 16
+          if has_needed:
+              print("::error::proot masih dinamis — DT_NEEDED ada")
+              sys.exit(1)
+
+          print(f"OK: ELF64 aarch64 STATIS ({len(data)} byte) — "
+                "tanpa PT_INTERP & tanpa DT_NEEDED")
+          PY
 
       # Artefak dipakai ci.yml (job build) untuk diletakkan sebagai
       # android/app/libs/arm64-v8a/libproot.so (lihat scripts/build_proot_aarch64.sh).

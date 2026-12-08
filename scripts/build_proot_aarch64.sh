@@ -12,10 +12,11 @@ WORK_DIR="${WORK_DIR:-$(pwd)/.ci-build/proot}"
 
 # Deps build (Debian/Ubuntu runner): clang + gcc + make + git.
 # talloc TIDAK dari paket — dibangun statis dari sumber samba (libtalloc.so.2
-# tidak ada di Android; NEEDED akhir proot hanya libc.so).
+# tidak ada di Android; proot di-link -static, tanpa DT_NEEDED). libc6-dev
+# disyaratkan eksplisit — menyediakan libc.a untuk -static (glibc).
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    git build-essential clang pkg-config make
+    git build-essential clang pkg-config make libc6-dev
 
 # Klon sumber proot ( shallow, ref terkunci ).
 if [ ! -d "${WORK_DIR}/.git" ]; then
@@ -45,12 +46,16 @@ printf 'Name: talloc\nDescription: static\nVersion: 2.4.3\nLibs:\n' > /tmp/fakep
 
 # Bangun hanya biner proot (bukan proot - care) dengan clang.
 # WITHOUT_PYTHON=1: extension python mati (libpython tak ada di Android).
-# talloc statis via LDFLAGS — NEEDED akhir hanya libc.so.
+# talloc statis via LDFLAGS + "-static": biner proot STATIS penuh —
+# libproot.so tidak boleh dinamis glibc (PT_INTERP /lib/ld-linux-aarch64.so.1
+# tidak ada di Android → execve ENOENT); tanpa PT_INTERP & tanpa DT_NEEDED.
 make -C "${WORK_DIR}/src" clean >/dev/null 2>&1 || true
-PKG_CONFIG_PATH=/tmp/fakepc LDFLAGS="/tmp/libtallocfull.a" \
+PKG_CONFIG_PATH=/tmp/fakepc LDFLAGS="/tmp/libtallocfull.a -static" \
     WITHOUT_PYTHON=1 CARE=false CC=clang make -C "${WORK_DIR}/src" proot
 
-# Verifikasi NEEDED: hanya libc yang boleh.
+# Verifikasi NEEDED: biner statis seharusnya tak punya section .dynamic —
+# bila masih dinamis, libtalloc/libpython wajib absen (guard ELF penuh
+# (machine 183 + PT_INTERP/DT_NEEDED) ada di workflow build-proot.yml).
 if readelf -d "${WORK_DIR}/src/proot" | grep -E 'libtalloc|libpython'; then
     echo "ERROR: proot masih butuh library non-Android" >&2
     exit 1

@@ -129,7 +129,9 @@ void main() {
     await tester.pump();
   });
 
-  testWidgets('rootfs sudah terpasang → tombol "Impor paket…" hilang',
+  testWidgets(
+      'rootfs sudah terpasang → tombol "Impor paket…" tetap tampil & aktif '
+      '(pemulihan rootfs rusak: impor menghapus rootfs lama lalu pasang ulang)',
       (tester) async {
     final bridge = _FakeRuntimeBridge(
       rootfs: const RootfsStatus(
@@ -141,8 +143,9 @@ void main() {
     );
     await tester.pumpWidget(_app(bridge));
     await tester.pump();
-    expect(find.text('Impor paket…'), findsNothing);
-    await tester.pumpWidget(const SizedBox());
+    expect(find.text('Impor paket…'), findsOneWidget);
+    expect(_tombol(tester, 'Impor paket…').onPressed, isNotNull);
+    await tester.pumpWidget(const SizedBox()); // unmount → poll timer batal
     await tester.pump();
   });
 

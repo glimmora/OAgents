@@ -586,20 +586,20 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
                   icon: const Icon(Icons.download_outlined, size: 18),
                   label: const Text('Pasang Lingkungan'),
                 ),
-                // Impor paket offline — tampil hanya saat rootfs belum
-                // terpasang: pilih "rootfs+opencode.tar.gz" dari storage,
-                // dipasang tanpa unduhan (outline aksen, satu baris tombol
-                // dengan aksi existing).
-                if (rootfs != null && !rootfs.installed)
-                  OutlinedButton.icon(
-                    onPressed: _busy ? null : _importPackage,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: ZPalette.primary,
-                      side: const BorderSide(color: ZPalette.primary),
-                    ),
-                    icon: const Icon(Icons.folder_open_outlined, size: 18),
-                    label: const Text('Impor paket…'),
+                // Impor paket offline — SELALU tampil, juga saat rootfs
+                // sudah terpasang: importBundle native menghapus rootfs
+                // lama (deleteRecursively) sebelum ekstraksi, jadi impor
+                // ulang aman dan menjadi jalur pemulihan rootfs rusak
+                // (mis. impor sebelumnya terputus di tengah).
+                OutlinedButton.icon(
+                  onPressed: _busy ? null : _importPackage,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: ZPalette.primary,
+                    side: const BorderSide(color: ZPalette.primary),
                   ),
+                  icon: const Icon(Icons.folder_open_outlined, size: 18),
+                  label: const Text('Impor paket…'),
+                ),
                 FilledButton.tonalIcon(
                   onPressed: _busy || !(rootfs?.installed ?? false)
                       ? null

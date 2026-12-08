@@ -893,15 +893,19 @@ class _LogCardState extends State<_LogCard> {
   /// Warna baris log ala konsol: OK hijau, FAIL/Galat merah, FIX/RETRY
   /// oranye, sisanya abu redup (default).
   Color _lineColor(String line) {
-    if (line.contains('… OK') || line.contains('berjalan') ||
+    if (line.contains('… OK') ||
+        line.contains('berjalan') ||
         line.contains('selesai')) {
       return const Color(0xFF69F0AE); // hijau A400
     }
-    if (line.contains('FAIL') || line.contains('Galat') ||
-        line.contains('GAGAL') || line.contains('gagal')) {
+    if (line.contains('FAIL') ||
+        line.contains('Galat') ||
+        line.contains('GAGAL') ||
+        line.contains('gagal')) {
       return const Color(0xFFFF5252); // merah A200
     }
-    if (line.contains('FIX') || line.contains('RETRY') ||
+    if (line.contains('FIX') ||
+        line.contains('RETRY') ||
         line.contains('auto-fix')) {
       return const Color(0xFFFFAB40); // oranye A200
     }

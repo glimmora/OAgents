@@ -88,7 +88,15 @@ class _FakeRuntimeBridge extends RuntimeBridge {
     if (gate != null) {
       await gate.future;
     }
-    return const ServerStatus(running: true, pid: 4321, port: 4096, upMs: 0);
+    // ready:true — kontrak baru: native menyatakan server siap sehingga
+    // layar tidak mem-poll 20×1 dtk di test (poll diuji file terpisah).
+    return const ServerStatus(
+      running: true,
+      pid: 4321,
+      port: 4096,
+      upMs: 0,
+      ready: true,
+    );
   }
 
   /// Test memancarkan satu event kemajuan ke layar.
@@ -361,11 +369,11 @@ void main() {
     await tester.pump();
     expect(find.text('Menjalankan…'), findsNothing);
     expect(_tombol(tester, 'Mulai Server').onPressed, isNotNull);
-    // serverStatus() dipanggil ulang setelah startServer; fake ini tetap
-    // melaporkan tidak berjalan → kartu server "Tidak berjalan" (perilaku
-    // riil bergantung hasil native; di sini cukup pastikan kartu sibuk
-    // hilang dan tombol aktif kembali).
-    expect(find.textContaining('Tidak berjalan'), findsOneWidget);
+    // Kontrak baru: startServer menjawab ready:true → server berjalan,
+    // log "Server berjalan — Port · PID · aktif" tercetak di Log bootstrap
+    // (bukan menunggu polling 20×1 dtk; serverStatus fake melaporkan
+    // mati sehingga kartu server kembali dari refresh _refreshServer).
+    expect(find.textContaining('Server berjalan — Port 4096'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
   });

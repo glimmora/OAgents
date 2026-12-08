@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart' show debugPrint, immutable;
 import 'package:flutter/services.dart';
 
 import 'package:oagents/models/runtime_status.dart';
@@ -170,6 +170,8 @@ class RuntimeBridge {
     if (map['ok'] == false) {
       throw BridgeException(map['error']?.toString() ?? 'startServer gagal');
     }
+    // fromJson toleran kontrak lama {ok,pid,port} & baru
+    // {ok,pid,port,ready,version,upMs} — key baru absent → default aman.
     return ServerStatus.fromJson(map);
   }
 
@@ -183,6 +185,42 @@ class RuntimeBridge {
   Future<ServerStatus> serverStatus() async {
     final raw = await _invoke('serverStatus');
     return ServerStatus.fromJson(_ensureMap(raw));
+  }
+
+  /// `repairEnvironment` — kontrak baru: Kotlin memeriksa & memperbaiki
+  /// lingkungan (izin bit, symlink/hardlink biner, integritas arsip,
+  /// restart server yang mati). Balasan `{ok, actions:[String]}` — daftar
+  /// aksi perbaikan yang dilakukan (bisa kosong = tidak ada yang perlu
+  /// diperbaiki). Kegagalan kanal → BridgeException (aturan kontrak sama).
+  ///
+  /// Event kemajuan tahap `repair` (detail per aksi) terpancar lewat
+  /// `oagents/progress` — pemanggil membacanya lewat [progressEvents].
+  Future<RepairResult> repairEnvironment() async {
+    final raw = await _invoke('repairEnvironment');
+    final map = _ensureMap(raw);
+    if (map['ok'] == false) {
+      throw BridgeException(
+        map['error']?.toString() ?? 'repairEnvironment gagal',
+      );
+    }
+    return RepairResult.fromJson(map);
+  }
+
+  /// `serverLogTail` — kontrak baru: N baris terakhir log server opencode
+  /// dari native. Balasan `{ok, lines:[String]}`; lines kosong bila belum
+  /// ada log. Kegagalan kanal → BridgeException (aturan kontrak sama).
+  Future<ServerLogTail> serverLogTail({int lines = 100}) async {
+    final raw = await _invoke(
+      'serverLogTail',
+      <String, dynamic>{'lines': lines},
+    );
+    final map = _ensureMap(raw);
+    if (map['ok'] == false) {
+      throw BridgeException(
+        map['error']?.toString() ?? 'serverLogTail gagal',
+      );
+    }
+    return ServerLogTail.fromJson(map);
   }
 
   // ------------------------------------------------------------------ exec
@@ -338,4 +376,96 @@ class ProxyResponse {
   final int? contentLength;
 
   bool get isOk => status >= 200 && status < 300;
+}
+
+/// Hasil `repairEnvironment` — daftar aksi perbaikan yang dilakukan native.
+@immutable
+class RepairResult {
+  const RepairResult({required this.ok, required this.actions});
+
+  factory RepairResult.fromJson(Map<String, dynamic> json) {
+    return RepairResult(
+      ok: json['ok'] == true,
+      actions: _asStringList(json['actions']),
+    );
+  }
+
+  final bool ok;
+
+  /// Nama aksi perbaikan yang dilakukan Kotlin — kosong berarti lingkungan
+  /// sehat dan tidak ada yang perlu diperbaiki. Setiap string apa adanya
+  /// dari native (teks Indonesia), ditampilkan ke Log bootstrap.
+  final List<String> actions;
+
+  /// Parser toleran: list string native bisa dikirim sebagai List apa pun
+  /// (elemen non-String di-map ke string, bukan dilempar — pola _ensureMap).
+  static List<String> _asStringList(dynamic v) {
+    if (v is List) {
+      return [for (final item in v) item.toString()];
+    }
+    if (v is String) {
+      // Kotlin lama membungkus list sebagai string JSON — coba decode.
+      final decoded = _tryDecodeJson(v);
+      if (decoded is List) {
+        return [for (final item in decoded) item.toString()];
+      }
+    }
+    return const <String>[];
+  }
+
+  /// Decode JSON aman (pola _tryDecodeJson di RuntimeBridge): null bila
+  /// string kosong/rusak/bukan JSON.
+  static dynamic _tryDecodeJson(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    try {
+      return jsonDecode(trimmed);
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Hasil `serverLogTail` — baris terakhir log server opencode.
+@immutable
+class ServerLogTail {
+  const ServerLogTail({required this.ok, required this.lines});
+
+  factory ServerLogTail.fromJson(Map<String, dynamic> json) {
+    return ServerLogTail(
+      ok: json['ok'] == true,
+      lines: _asStringList(json['lines']),
+    );
+  }
+
+  final bool ok;
+
+  /// Baris log terakhir dari native (urutan sesuai log asli). Kosong bila
+  /// server belum menghasilkan log apa pun.
+  final List<String> lines;
+
+  static List<String> _asStringList(dynamic v) {
+    if (v is List) {
+      return [for (final item in v) item.toString()];
+    }
+    if (v is String) {
+      final decoded = _tryDecodeJson(v);
+      if (decoded is List) {
+        return [for (final item in decoded) item.toString()];
+      }
+    }
+    return const <String>[];
+  }
+
+  /// Decode JSON aman (pola _tryDecodeJson di RuntimeBridge): null bila
+  /// string kosong/rusak/bukan JSON.
+  static dynamic _tryDecodeJson(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    try {
+      return jsonDecode(trimmed);
+    } catch (_) {
+      return null;
+    }
+  }
 }

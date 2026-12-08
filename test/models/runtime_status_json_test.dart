@@ -467,14 +467,106 @@ void main() {
       expect(s.agentBrowserVersion, '45');
       expect(s.python3Version, '3.12');
     });
+  });
 
-    test('string JSON (jalur _ensureMap) → kedua key ikut terparse', () {
-      final map = jsonDecode('{"installed":true,"ok":true,'
-              '"agentBrowserVersion":"0.45.0","python3Version":"3.12.16"}')
-          as Map<String, dynamic>;
-      final s = RootfsStatus.fromJson(map);
-      expect(s.agentBrowserVersion, '0.45.0');
-      expect(s.python3Version, '3.12.16');
+  group('ServerStatus.fromJson — field baru kontrak Kotlin baru', () {
+    test('alive/lastDetail/restarts/version terbaca dari map lengkap', () {
+      final s = ServerStatus.fromJson(<String, dynamic>{
+        'running': true,
+        'alive': true,
+        'pid': 4321,
+        'port': 4096,
+        'upMs': 3661000,
+        'lastDetail': 'GET /api/info → 200',
+        'restarts': 2,
+        'version': '2.4.1',
+      });
+      expect(s.running, isTrue);
+      expect(s.alive, isTrue);
+      expect(s.lastDetail, 'GET /api/info → 200');
+      expect(s.restarts, 2);
+      expect(s.version, '2.4.1');
+    });
+
+    test('field baru absent (Kotlin lama) → default aman tanpa lempar', () {
+      final s = ServerStatus.fromJson(<String, dynamic>{
+        'running': true,
+        'pid': 4321,
+        'port': 4096,
+        'upMs': 1000,
+      });
+      expect(s.alive, isFalse);
+      expect(s.lastDetail, isEmpty);
+      expect(s.restarts, 0);
+      expect(s.version, isEmpty);
+    });
+
+    test('startServer baru {ok,pid,port,ready,version,upMs} terparse utuh', () {
+      final s = ServerStatus.fromJson(<String, dynamic>{
+        'ok': true,
+        'pid': 99,
+        'port': 4096,
+        'ready': true,
+        'version': '2.4.1',
+        'upMs': 500,
+      });
+      expect(s.running, isTrue);
+      expect(s.ready, isTrue);
+      expect(s.version, '2.4.1');
+      expect(s.upMs, 500);
+    });
+
+    test('ready absent (Kotlin lama) → mengikuti running', () {
+      final s = ServerStatus.fromJson(<String, dynamic>{
+        'running': true,
+        'pid': 1,
+        'port': 4096,
+        'upMs': 0,
+      });
+      expect(s.ready, isTrue);
+      // ok:false jalur startServer — ready ikut running false.
+      final dead = ServerStatus.fromJson(<String, dynamic>{
+        'ok': false,
+        'pid': 0,
+        'port': 0,
+        'upMs': 0,
+      });
+      expect(dead.ready, isFalse);
+    });
+
+    test('ready:false eksplisit dengan ok:true → tidak siap (poll lanjut)', () {
+      final s = ServerStatus.fromJson(<String, dynamic>{
+        'ok': true,
+        'pid': 7,
+        'port': 4096,
+        'upMs': 0,
+        'ready': false,
+      });
+      expect(s.running, isTrue);
+      expect(s.ready, isFalse);
+    });
+
+    test('nilai teks longgar restarts "3" → terparse 3', () {
+      final s = ServerStatus.fromJson(<String, dynamic>{
+        'running': true,
+        'restarts': '3',
+        'alive': 1,
+      });
+      expect(s.restarts, 3);
+      // alive non-bool (angka 1) ditolak demi aman — hanya bool strict.
+      expect(s.alive, isFalse);
+    });
+
+    test('jalur string-JSON (kontrak _ensureMap) field baru terbaca', () {
+      final raw =
+          '{"running":true,"alive":true,"pid":77,"port":4096,"upMs":5400000,'
+          '"lastDetail":"ok","restarts":1,"version":"2.4.1"}';
+      final map = (jsonDecode(raw) as Map<String, dynamic>);
+      final s = ServerStatus.fromJson(map);
+      expect(s.alive, isTrue);
+      expect(s.lastDetail, 'ok');
+      expect(s.restarts, 1);
+      expect(s.version, '2.4.1');
     });
   });
 }

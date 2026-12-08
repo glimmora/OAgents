@@ -47,6 +47,12 @@ class RuntimePlugin(private val context: Context) {
         const val PROOT_LIBRARY = "libproot.so"
         const val MAX_AUTO_RESTARTS = 3
         const val HTTP_TIMEOUT_MS = 15_000
+        const val DEFAULT_SERVER_PORT = 4096
+        const val SERVER_LOG_DIR_NAME = "runtime"
+        const val SERVER_LOG_NAME = "server.log"
+        const val SERVER_LOG_TAIL_LINES = 100
+        const val SERVER_START_POLL_ROUNDS = 30
+        const val SERVER_START_POLL_DELAY_MS = 700L
         private const val READ_CHUNK = 16 * 1024
         private const val BUFFER_SIZE = 64 * 1024
 
@@ -87,6 +93,24 @@ class RuntimePlugin(private val context: Context) {
     @Volatile private var serverPort: Int = -1
     @Volatile private var startedAtMs: Long = 0L
     @Volatile private var pid: Int = -1
+    // K1/K3: snapshot arg startServer terakhir — watcher restart memakai
+    // env+workDir ASLI (bug D: restart tidak menyuntik ulang env → kredensial
+    // hilang saat restart otomatis).
+    @Volatile private var lastEnv: JSONObject = JSONObject()
+    @Volatile private var lastWorkDir: File? = null
+    // K1: password server (parse stdout "server password XXXX") — TIDAK
+    // PERNAH dikirim ke Dart (balasan channel tidak membawa field ini);
+    // hanya dipakai internal untuk Basic auth /api/info + httpProxy.
+    @Volatile private var serverPassword: String? = null
+    // K2: versi terakhir yang berhasil dibaca dari /api/info (sticky —
+    // tetap terkirim saat healthcheck transien gagal).
+    @Volatile private var lastVersion: String = ""
+    // K2/K3: string detail terakhir dari watcher/restart/error — memberi
+    // UI "sebab" langsung, bukan sekadar boolean running.
+    @Volatile private var lastDetail: String = ""
+    // K7: auth terakhir yang berhasil (dipakai httpProxy saat menyuntik
+    // Authorization bila pemanggil tidak menyertakannya).
+    @Volatile private var serverAuth: String? = null
     private val executor: ExecutorService = Executors.newCachedThreadPool { r ->
         Thread(r, "oagents-runtime").apply { isDaemon = true }
     }
@@ -94,6 +118,9 @@ class RuntimePlugin(private val context: Context) {
     @Volatile private var restartCount = 0
     private val generation = AtomicLong(0)
     private var progressSink: EventChannel.EventSink? = null
+    // K1: regex password stdout server + lock tulis server.log.
+    private val serverPasswordRegex = Regex("server password (\\S+)")
+    private val serverLogLock = Any()
 
     // --- Registrasi --------------------------------------------------------
     fun register(engine: FlutterEngine) {
@@ -140,6 +167,13 @@ class RuntimePlugin(private val context: Context) {
             "startServer" -> executor.execute(safe(call, result) { startServer(call.arguments, result) })
             "stopServer" -> executor.execute(safe(call, result) { stopServer(result) })
             "serverStatus" -> executor.execute(safe(call, result) { serverStatus(result) })
+            // repairEnvironment (K5): bersihkan proot orphan di port 4096 +
+            // pulihkan integritas komponen rootfs (chmod/symlink/marker) —
+            // dipanggil Dart saat Runtime bermasalah sebelum mulai ulang.
+            "repairEnvironment" -> executor.execute(safe(call, result) { repairEnvironment(result) })
+            // serverLogTail (K6): {ok, lines:[100 baris terakhir server.log]} —
+            // dipakai UI Log server (diagnosa tanpa adb logcat).
+            "serverLogTail" -> executor.execute(safe(call, result) { serverLogTail(result) })
             "execInRootfs" -> executor.execute(safe(call, result) { execInRootfs(call.arguments, result) })
             "httpProxy" -> executor.execute(safe(call, result) { httpProxy(call.arguments, result) })
             else -> result.notImplemented()
@@ -1646,12 +1680,23 @@ class RuntimePlugin(private val context: Context) {
 
     // --- startServer -------------------------------------------------------
     // arg: {port, env:{K1:V1,...}, workDir}
-    // Menjalankan: proot -R <rootfs> -b <workDir>:/work /bin/opencode serve
+    // Menjalankan: proot -0 -R <rootfs> -b <workDir>:/work /bin/opencode serve
     //              --port <port> --hostname 127.0.0.1
+    //
+    // Audit 2026-12-08 (akar server mati di device, K1+K8):
+    //  A. HOME=/root harus WRITABLE DI DALAM ROOTFS — proot -0 memetakan
+    //     /root → rootfs/root; bila tidak ada, opencode exit-1 seketika
+    //     (PlatformError mkdir $HOME/.local/share/opencode/log) → mkdirs()
+    //     sebelum start + env HOME=/root.
+    //  C. balasan menunggu READY: poll /api/info (30×700ms, timeout ~21 dtk)
+    //     dengan Basic auth; sukses = 200. Bila password belum terparse dan
+    //     /api/info balas 401, server dianggap hidup — lanjut menunggu
+    //     password; timeout → ok=false + tail server.log.
+    //  E. stderr ikut disalurkan ke server.log (diagnosis exit PlatformError).
     private fun startServer(arg: Any?, result: MethodChannel.Result) {
         try {
             val args = toJsonObject(arg)
-            val port = args.optInt("port", 4096)
+            val port = args.optInt("port", DEFAULT_SERVER_PORT)
             if (port <= 0 || port > 65535) throw IllegalArgumentException("port tidak valid: $port")
             val workDirPath = args.optString("workDir")
             val envJson = args.optJSONObject("env") ?: JSONObject()
@@ -1666,7 +1711,39 @@ class RuntimePlugin(private val context: Context) {
             val workDir = if (workDirPath.isEmpty()) context.filesDir else File(workDirPath)
             if (!workDir.isDirectory) throw IllegalArgumentException("workDir tidak ada: $workDir")
 
-            stopInternal(killForcibly = false)
+            // K1(b): snapshot arg untuk watcher restart (bug D).
+            lastEnv = JSONObject(envJson.toString())
+            lastWorkDir = workDir
+
+            // K1(a): $HOME di dalam rootfs harus ada sebelum pb.start() —
+            // proot "-0" fake-root memetakan /root ke rootfs/root; tanpa ini
+            // opencode exit-1 seketika di mkdir ~/.local/share/opencode/log.
+            val homeInRootfs = File(rootfs, "root")
+            if (!homeInRootfs.isDirectory && !homeInRootfs.mkdirs()) {
+                Log.w(TAG, "gagal membuat ${homeInRootfs.path} — coba lanjut")
+            }
+
+            // K4: pra-start bersih-bersih + TUNGGU port bebas — app-kill OS
+            // meninggalkan orphan proot memegang port (bug F) → start baru
+            // bind EADDRINUSE. Gagal → tetap lanjut dengan warn.
+            stopInternal(killForcibly = true)
+            val free = waitUntilPortFree(port)
+            if (!free) {
+                Log.w(TAG, "port $port masih sibuk pra-start — lanjut memulai (mungkin bind gagal)")
+                lastDetail = "port $port masih sibuk pra-start"
+            }
+
+            // K8: port terpakai proses LAIN (server opencode / proot orphan) →
+            // sinyal jelas SEBELUM pb.start(), bukan bind gagal senyap
+            // kemudian. Connect sukses = ada listener aktif. Dipanggil
+            // SETELAH stopInternal + tunggu port bebas supaya proses milik
+            // kita sendiri (mulai ulang) tidak dianggap penyusup
+            // (double-start tetap boleh).
+            guardPortOccupied(port)
+
+            // Buka server.log BARU per sesi (append dipisah tahun).
+            val logFile = serverLogFile()
+            val logStream = openServerLogForStart(logFile)
 
             // "-0" fake-root: di dalam rootfs proses tampak sebagai root —
             // diperlukan agar `apt-get install` (syarat user: sandbox bisa
@@ -1706,35 +1783,269 @@ class RuntimePlugin(private val context: Context) {
             startedAtMs = System.currentTimeMillis()
             pid = pidOf(p).toInt()
             restartCount = 0
+            serverPassword = null
+            serverAuth = null
+            lastVersion = ""
+            lastDetail = "menunggu server siap (pid $pid, port $port)"
             watcherStop.set(false)
 
-            // Salurkan log opencode ke logcat (debuggability tanpa UI).
-            executor.execute {
-                try {
-                    p.inputStream.bufferedReader().forEachLine { Log.i(TAG, "opencode: $it") }
-                } catch (ignored: Throwable) {
-                }
-            }
-            executor.execute {
-                try {
-                    p.errorStream.bufferedReader().forEachLine { Log.w(TAG, "opencode-err: $it") }
-                } catch (ignored: Throwable) {
-                }
-            }
+            // K1(c)/(e): salurkan stdout ke server.log + logcat — password
+            // "server password XXXX" di-parse ke field (thread pembaca),
+            // stderr ikut dicatat (baris PlatformError terlihat di log).
+            pipeServerLog(p, logFile, logStream)
 
             startWatcher()
 
+            // K1(c): POLL /api/info dengan Basic auth — hanya balas ok setelah
+            // server benar-benar siap (bug C: balas ok sebelum siap).
+            val probeStart = System.currentTimeMillis()
+            val probed = pollServerReady(port, p)
+            val ready = probed.second
+            var version = ""
+            if (ready) {
+                version = queryApiInfoVersion(port)
+                lastVersion = version
+                lastDetail = "server siap (pid $pid, port $port)"
+                emitProgress("booting", 100, "server opencode siap di port $port")
+            }
             result.successJson(JSONObject()
-                .put("ok", true)
+                .put("ok", ready)
                 .put("pid", pid)
-                .put("port", port))
+                .put("port", port)
+                .put("ready", ready)
+                .put("version", version)
+                .put("upMs", System.currentTimeMillis() - probeStart)
+                .apply {
+                    if (!ready) {
+                        put("error", "server belum siap setelah 21 dtk / tidak siap dalam 20 dtk (cek server.log)")
+                        put("tail", serverLogTailLines(SERVER_LOG_TAIL_LINES).joinToString("\n"))
+                    }
+                })
         } catch (t: Throwable) {
             Log.e(TAG, "startServer gagal", t)
+            lastDetail = "start gagal: ${t.message ?: t.javaClass.simpleName}"
             result.successJson(okError(t))
         }
     }
 
-    /** Awasi proses; jika mati tak disengaja, restart otomatis maks 3x dengan event "booting". */
+    /**
+     * K1: thread pembaca stdout+stderr server — tiap baris ditulis ke
+     * server.log (filesDir/runtime/server.log) DAN logcat; baris yang
+     * memuat "server password <PWD>" di-parse ke field [serverPassword]
+     * (tidak pernah dikirim ke Dart) + hitung Basic auth "opencode:<pwd>".
+     * Stderr dipisah thread sendiri (log opencode-err: prefix).
+     */
+    private fun pipeServerLog(p: Process, logFile: File, logStream: FileOutputStream?) {
+        executor.execute {
+            try {
+                p.inputStream.bufferedReader().forEachLine { line ->
+                    appendServerLogLine(logFile, logStream, line)
+                    Log.i(TAG, "opencode: $line")
+                    parseServerPassword(line)
+                }
+            } catch (ignored: Throwable) {
+            } finally {
+                try { logStream?.close() } catch (_: Throwable) {}
+            }
+        }
+        executor.execute {
+            try {
+                p.errorStream.bufferedReader().forEachLine { line ->
+                    appendServerLogLine(logFile, null, line)
+                    Log.w(TAG, "opencode-err: $line")
+                }
+            } catch (ignored: Throwable) {
+            }
+        }
+    }
+
+    /** Buka server.log baru untuk sesi (truncate; sesi lama diganti). */
+    private fun openServerLogForStart(logFile: File): FileOutputStream? = try {
+        val dir = logFile.parentFile
+        if ((dir == null || !dir.isDirectory) && (dir?.mkdirs() != true)) null
+        else FileOutputStream(logFile, false).apply { write("--- sesi baru ---\n".toByteArray()) }
+    } catch (t: Throwable) {
+        Log.w(TAG, "gagal membuka server.log: ${t.message}")
+        null
+    }
+
+    /** Tulis satu baris ke server.log (sinkap kapasitas — 128 KB terakhir). */
+    private fun appendServerLogLine(logFile: File, shared: FileOutputStream?, line: String) {
+        try {
+            synchronized(serverLogLock) {
+                if (shared != null) {
+                    shared.write((line + "\n").toByteArray())
+                    shared.flush()
+                } else {
+                    logFile.parentFile?.mkdirs()
+                    java.io.FileOutputStream(logFile, true).use {
+                        it.write((line + "\n").toByteArray())
+                    }
+                }
+                trimServerLog(logFile)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "gagal tulis server.log: ${t.message}")
+        }
+    }
+
+    /** Jaga server.log < 256 KB (buang separuh awal) — log panjang tak berguna. */
+    private fun trimServerLog(logFile: File) {
+        try {
+            if (logFile.length() > 256 * 1024L) {
+                val text = logFile.readText()
+                val keep = text.substring(text.length / 2)
+                java.io.FileOutputStream(logFile, false).use { it.write(keep.toByteArray()) }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * K1(e): parse "server password XXXX" dari stdout — setiap baris
+     * diperiksa (password bisa datang kapan pun). Password TIDAK pernah
+     * dikirim ke Dart; hanya jadi Basic auth internal.
+     */
+    private fun parseServerPassword(line: String) {
+        if (serverPassword != null) return
+        val m = serverPasswordRegex.find(line) ?: return
+        serverPassword = m.groupValues[1]
+        serverAuth = "Basic " + java.util.Base64.getEncoder()
+            .encodeToString("opencode:${serverPassword}".toByteArray())
+        Log.i(TAG, "server password terbaca dari stdout (disimpan internal)")
+    }
+
+    /**
+     * K1(c): poll /api/info 30×700ms (~21 dtk) dengan Basic auth.
+     * - 200 + version → READY (sukses).
+     * - 401 dengan password di tangan: tak mungkin (kita punya password);
+     *   berarti server lain / restart password baru → tetap menunggu.
+     * - password belum terparse (null) → koneksi ditolak/401 → menunggu
+     *   (stdout password datang di baris pertama, biasanya seketika).
+     * - proses mati lebih dulu → langsung gagal.
+     * @return Pair(waktuMs, ready) — 200 OK → true.
+     */
+    private fun pollServerReady(port: Int, p: Process): Pair<Long, Boolean> {
+        val start = System.currentTimeMillis()
+        for (round in 0 until SERVER_START_POLL_ROUNDS) {
+            if (p.isAlive.not()) {
+                // Jangan timpa kesimpulan watcher ("mati permanen" /
+                // "restart #N") — poll kalah cepat dari watcher crash-loop.
+                if (!lastDetail.contains("mati permanen") && !lastDetail.contains("restart #")) {
+                    lastDetail = "proses server mati saat menunggu siap (round $round) — cek server.log"
+                }
+                return Pair(System.currentTimeMillis() - start, false)
+            }
+            val code = try { fetchApiInfo(port) } catch (t: Throwable) { -1 }
+            if (code == 200) {
+                return Pair(System.currentTimeMillis() - start, true)
+            }
+            if (code == 401 && serverPassword == null) {
+                // Server HIDUP tapi password belum terparse (stdout lambat) —
+                // tunggu pembaca stdout; jangan hitung sebagai mati.
+                Log.d(TAG, "poll round $round: 401 password belum terparse — lanjut tunggu")
+            }
+            Thread.sleep(SERVER_START_POLL_DELAY_MS)
+        }
+        return Pair(System.currentTimeMillis() - start, false)
+    }
+
+    /** GET /api/info dengan Basic auth (bila password sudah ada). */
+    private fun fetchApiInfo(port: Int): Int {
+        val c = newConnection("http://$LOOPBACK:$port/api/info")
+        return try {
+            c.connectTimeout = 2_000
+            c.readTimeout = 2_000
+            c.requestMethod = "GET"
+            serverAuth?.let { c.setRequestProperty("Authorization", it) }
+            val code = c.responseCode
+            c.disconnect()
+            code
+        } catch (t: Throwable) {
+            -1
+        }
+    }
+
+    /** GET /api/info dengan Basic auth → parse "version" ("" bila gagal). */
+    private fun queryApiInfoVersion(port: Int): String {
+        val c = newConnection("http://$LOOPBACK:$port/api/info")
+        return try {
+            c.connectTimeout = 2_000
+            c.readTimeout = 2_000
+            c.requestMethod = "GET"
+            serverAuth?.let { c.setRequestProperty("Authorization", it) }
+            if (c.responseCode != 200) {
+                c.disconnect()
+                return ""
+            }
+            val body = readBody(c)
+            try { JSONObject(body).optString("version", "") } catch (_: Throwable) { "" }
+        } catch (t: Throwable) {
+            ""
+        }
+    }
+
+    /**
+     * K8: port dipakai proses lain (server opencode lain / proot orphan) →
+     * Tolak start dengan pesan jelas. Connect sukses = ada listener; bila
+     * /api/info balas 200/TLS-anomali → server opencode lain memegangnya.
+     * Proses milik KITA sendiri tidak dihitung (stopInternal membunuhnya).
+     */
+    private fun guardPortOccupied(port: Int) {
+        if (isPortOpen(port)) {
+            throw IllegalStateException(
+                "port $port dipakai proses lain (server lain / proot orphan) — " +
+                    "panggil repairEnvironment atau stopServer dulu",
+            )
+        }
+    }
+
+    /** TCP connect kecil: true bila ada listener aktif di port. */
+    private fun isPortOpen(port: Int): Boolean = try {
+        java.net.Socket().use { s ->
+            s.connect(java.net.InetSocketAddress(LOOPBACK, port), 400)
+            true
+        }
+    } catch (t: Throwable) {
+        false
+    }
+
+    /**
+     * K4: tunggu port bebas (500ms×10) — SIGKILL ke process group butuh
+     * waktu sebelum kernel melepas bind. Gagal → false (pemanggil memutuskan).
+     */
+    private fun waitUntilPortFree(port: Int): Boolean {
+        for (i in 0 until 10) {
+            if (!isPortOpen(port)) return true
+            Thread.sleep(500)
+        }
+        return !isPortOpen(port)
+    }
+
+    /** server.log path — filesDir/runtime/server.log (K6/K1). */
+    private fun serverLogFile(): File =
+        File(File(context.filesDir, SERVER_LOG_DIR_NAME), SERVER_LOG_NAME)
+
+    /** Baca N baris terakhir server.log (K6 + balasan timeout start). */
+    private fun serverLogTailLines(n: Int): List<String> {
+        return try {
+            val f = serverLogFile()
+            if (!f.isFile) emptyList()
+            else f.readLines().filter { it.isNotBlank() && it != "--- sesi baru ---" }.takeLast(n)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Awasi proses; jika mati tak disengaja, restart otomatis maks 3x.
+     *
+     * K3 (bug D + E): restart kini MENYUNTIK ULANG env+workDir ASLI
+     * ([lastEnv]/[lastWorkDir] — kredensial dipertahankan), pesan restart
+     * ditulis ke [lastDetail] + emitProgress (event terlihat UI), dan saat
+     * restart maksimum tercapai status jujur "mati permanen — lihat Log
+     * server" (bukan diam saja).
+     */
     private fun startWatcher() {
         val myGeneration = generation.incrementAndGet()
         Thread({
@@ -1749,46 +2060,64 @@ class RuntimePlugin(private val context: Context) {
                 // mati tak disengaja (bukan dari stopServer)
                 if (restartCount < MAX_AUTO_RESTARTS) {
                     restartCount++
-                    Log.w(TAG, "server mati tak disengaja — restart #${restartCount}/${MAX_AUTO_RESTARTS}")
-                    emitProgress("booting", 0, "server mati tak disengaja, restart #$restartCount")
+                    val msg = "server mati tak disengaja — restart #$restartCount/$MAX_AUTO_RESTARTS"
+                    Log.w(TAG, msg)
+                    lastDetail = msg
+                    emitProgress("booting", 0, msg)
                     try {
+                        // K3: re-inject env + workDir ASLI — versi lama hanya
+                        // PROOT_NO_SECCOMP + PATH sehingga kredensial hilang
+                        // setelah restart otomatis.
+                        val workDir = lastWorkDir ?: context.filesDir
                         val cmd = mutableListOf(
                             prootBinary()?.absolutePath ?: return@Thread,
                             "-0",
                             "-R", rootfsDir().absolutePath,
-                            "-b", "${context.filesDir.absolutePath}:/work",
+                            "-b", "${workDir.absolutePath}:/work",
                             "/bin/opencode", "serve",
                             "--port", serverPort.toString(),
                             "--hostname", LOOPBACK
                         )
                         val pb = ProcessBuilder(cmd)
-                        pb.environment().put("PROOT_NO_SECCOMP", "1")
-                        pb.environment().put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                        pb.environment().apply {
+                            put("HOME", "/root")
+                            put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                            put("TERM", "xterm-256color")
+                            put("PROOT_NO_SECCOMP", "1")
+                            val keys = lastEnv.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                put(k, lastEnv.optString(k))
+                            }
+                        }
+                        // K1(a): pastikan /root di rootfs masih ada (bisa
+                        // terhapus saat apt upgrade membersihkan home).
+                        val homeInRootfs = File(rootfsDir(), "root")
+                        if (!homeInRootfs.isDirectory) homeInRootfs.mkdirs()
+                        val logFile = serverLogFile()
+                        val logStream = openServerLogAppend(logFile)
                         val p2 = pb.start()
                         process = p2
                         pid = pidOf(p2).toInt()
                         startedAtMs = System.currentTimeMillis()
-                        emitProgress("booting", 100, "server dinyalakan ulang (pid $pid)")
-                        executor.execute {
-                            try {
-                                p2.inputStream.bufferedReader().forEachLine { Log.i(TAG, "opencode: $it") }
-                            } catch (ignored: Throwable) {
-                            }
-                        }
-                        executor.execute {
-                            try {
-                                p2.errorStream.bufferedReader().forEachLine { Log.w(TAG, "opencode-err: $it") }
-                            } catch (ignored: Throwable) {
-                            }
-                        }
+                        // Password sesi baru bisa berbeda — reset supaya pembaca
+                        // stdout mem-parse ulang (bukan pakai password basi).
+                        serverPassword = null
+                        serverAuth = null
+                        lastVersion = ""
+                        lastDetail = "server dinyalakan ulang (pid $pid) — restart #$restartCount"
+                        emitProgress("booting", 50, lastDetail)
+                        pipeServerLog(p2, logFile, logStream)
                     } catch (t: Throwable) {
                         Log.e(TAG, "restart gagal", t)
+                        lastDetail = "restart gagal: ${t.message ?: t.javaClass.simpleName}"
                         emitProgress("booting", 0, "restart gagal: ${t.message}")
                         return@Thread
                     }
                 } else {
                     Log.e(TAG, "restart maksimum tercapai ($MAX_AUTO_RESTARTS) — berhenti")
-                    emitProgress("booting", 0, "restart maksimum tercapai, server dibiarkan mati")
+                    lastDetail = "server mati permanen — lihat Log server (restart maksimum tercapai)"
+                    emitProgress("booting", 0, "server mati permanen — lihat Log server")
                     return@Thread
                 }
             }
@@ -1796,6 +2125,16 @@ class RuntimePlugin(private val context: Context) {
             isDaemon = true
             start()
         }
+    }
+
+    /** Buka server.log mode APPEND (restart dalam sesi yang sama). */
+    private fun openServerLogAppend(logFile: File): FileOutputStream? = try {
+        val dir = logFile.parentFile
+        if ((dir == null || !dir.isDirectory) && (dir?.mkdirs() != true)) null
+        else FileOutputStream(logFile, true).apply { write("--- restart ---\n".toByteArray()) }
+    } catch (t: Throwable) {
+        Log.w(TAG, "gagal membuka server.log (append): ${t.message}")
+        null
     }
     // --- stopServer ---------------------------------------------------------
     private fun stopInternal(killForcibly: Boolean) {
@@ -1849,6 +2188,7 @@ class RuntimePlugin(private val context: Context) {
             serverPort = -1
             pid = -1
             startedAtMs = 0L
+            lastDetail = "server dihentikan oleh pengguna"
             result.successJson(ok())
         } catch (t: Throwable) {
             result.successJson(okError(t))
@@ -1856,37 +2196,210 @@ class RuntimePlugin(private val context: Context) {
     }
 
     // --- serverStatus -------------------------------------------------------
+    // K2 (bug B + uptime '-' + kartu vs log kontradiksi):
+    //  - healthcheck /api/info kini MENYERTAKAN Basic auth → 200 = healthy
+    //    (versi lama selalu 401 → "Tidak berjalan" padahal server hidup).
+    //  - alive dipisah dari healthy: alive = proses hidup; running = alive
+    //    (kartu jujur); version sticky dari /api/info terakhir.
+    //  - 401 berarti server HIDUP tapi password belum terparse/auth salah —
+    //    perlakukan alive=true healthy=false (bukan mati).
     private fun serverStatus(result: MethodChannel.Result) {
         try {
             val p = process
-            val running = p != null && p.isAlive
+            val alive = p != null && p.isAlive
             var healthy = false
             var version = ""
-            if (running && serverPort > 0) {
-                healthy = try {
-                    val c = newConnection("http://$LOOPBACK:$serverPort/api/info")
-                    c.connectTimeout = 5_000
-                    c.readTimeout = 5_000
-                    c.requestMethod = "GET"
-                    val code = c.responseCode
-                    val body = readBody(c)
-                    c.disconnect()
-                    if (code == 200) {
-                        version = try {
-                            JSONObject(body).optString("version", "")
-                        } catch (ignored: Throwable) { "" }
-                        true
-                    } else false
-                } catch (t: Throwable) {
-                    Log.d(TAG, "healthcheck /api/info gagal: ${t.message}")
-                    false
+            if (alive && serverPort > 0) {
+                val code = try { fetchApiInfo(serverPort) } catch (t: Throwable) { -1 }
+                if (code == 200) {
+                    healthy = true
+                    version = queryApiInfoVersion(serverPort)
+                    if (version.isNotEmpty()) lastVersion = version
+                } else if (code == 401 && serverPassword == null) {
+                    // Server hidup, password belum terparse (stdout lambat) —
+                    // bukan mati; tetap alive, belum healthy.
+                    Log.d(TAG, "healthcheck 401 — password belum terparse")
                 }
             }
+            if (version.isEmpty()) version = lastVersion
             result.successJson(JSONObject()
-                .put("running", running && healthy)
-                .put("pid", if (running) pid else -1)
+                .put("running", alive)
+                .put("alive", alive)
+                .put("healthy", healthy)
+                .put("pid", if (alive) pid else -1)
                 .put("port", if (serverPort > 0) serverPort else -1)
-                .put("upMs", if (running && startedAtMs > 0) System.currentTimeMillis() - startedAtMs else 0))
+                .put("upMs", if (alive && startedAtMs > 0) System.currentTimeMillis() - startedAtMs else 0)
+                .put("version", version)
+                .put("lastDetail", lastDetail)
+                .put("restarts", restartCount))
+        } catch (t: Throwable) {
+            result.successJson(okError(t))
+        }
+    }
+
+    // --- repairEnvironment (K5) ---------------------------------------------
+    // (a) proot orphan (app-kill OS meninggalkan proses memegang port 4096):
+    //     scan /proc/*/cmdline mencari "libproot.so" + PID != proses kita →
+    //     kill -9. Kita tidak bisa membaca nativeLibraryDir dari luar, jadi
+    //     cocokkan path biner yang memuat nama libproot.so saja.
+    // (b) integritas komponen rootfs: bin/sh & bin/opencode executable;
+    //     usr/local/bin/python3 symlink utuh (target python3.12) — buat ulang
+    //     bila rusak; marker versi (agent-browser.version / python3.version)
+    //     yang menunjuk biner hilang → HAPUS marker (status jujur), bukan
+    //     biarkan rootfsStatus berbohong "terpasang".
+    // Balas {ok, actions:[...daftar string...]}; tiap aksi memancarkan
+    // EventChannel progress "repair".
+    private fun repairEnvironment(result: MethodChannel.Result) {
+        try {
+            val rootfs = rootfsDir()
+            if (!rootfs.isDirectory) {
+                throw IllegalStateException("rootfs belum ada — gunakan Impor/Pasang")
+            }
+            val actions = mutableListOf<String>()
+            emitProgress("repair", 0, "memeriksa lingkungan runtime")
+
+            // (a) bunuh proot orphan yang memegang port server default.
+            actions.addAll(killOrphanProot())
+
+            // (b) integritas komponen.
+            val sh = File(rootfs, "bin/sh")
+            if (sh.isFile && !sh.canExecute()) {
+                if (sh.setExecutable(true, false)) {
+                    actions.add("chmod +x bin/sh")
+                    emitProgress("repair", 25, "chmod +x bin/sh")
+                }
+            }
+            val opencode = File(rootfs, OPENCODE_RELATIVE_PATH)
+            if (opencode.isFile && !opencode.canExecute()) {
+                if (opencode.setExecutable(true, false)) {
+                    actions.add("chmod +x bin/opencode")
+                    emitProgress("repair", 50, "chmod +x bin/opencode")
+                }
+            }
+
+            // python3: marker ada → symlink+target harus utuh.
+            val py3Marker = File(rootfs, "python3.version")
+            val py3 = File(rootfs, "usr/local/bin/python3")
+            if (py3Marker.isFile) {
+                val targetOk = py3.exists() && py3.canExecute()
+                if (!targetOk) {
+                    // Symlink rusak/hilang — cek target python3.12 utuh.
+                    val py312 = File(rootfs, "usr/local/bin/python3.12")
+                    if (py312.isFile && py312.canExecute()) {
+                        // Buat ulang symlink python3 → python3.12.
+                        try { py3.delete() } catch (_: Throwable) {}
+                        try {
+                            java.nio.file.Files.createSymbolicLink(
+                                py3.toPath(),
+                                java.nio.file.Paths.get("python3.12"),
+                            )
+                            actions.add("buat ulang symlink usr/local/bin/python3 → python3.12")
+                            emitProgress("repair", 65, "buat ulang symlink python3")
+                        } catch (t: Throwable) {
+                            actions.add("gagal buat ulang symlink usr/local/bin/python3: ${t.message}")
+                        }
+                    } else {
+                        // Target hilang total — marker bohong; hapus.
+                        if (py3Marker.delete()) {
+                            actions.add("hapus marker python3.version (biner hilang)")
+                            emitProgress("repair", 65, "hapus marker python3.version (biner hilang)")
+                        }
+                    }
+                }
+            }
+
+            // agent-browser: marker ada → biner harus utuh.
+            val abMarker = File(rootfs, "agent-browser.version")
+            val abBin = File(rootfs, "bin/agent-browser")
+            if (abMarker.isFile && !abBin.isFile) {
+                if (abMarker.delete()) {
+                    actions.add("hapus marker agent-browser.version (biner hilang)")
+                    emitProgress("repair", 80, "hapus marker agent-browser.version (biner hilang)")
+                }
+            }
+            if (abBin.isFile && !abBin.canExecute() && abMarker.isFile) {
+                if (abBin.setExecutable(true, false)) {
+                    actions.add("chmod +x bin/agent-browser")
+                    emitProgress("repair", 85, "chmod +x bin/agent-browser")
+                }
+            }
+
+            // /root home (K1a) — pastikan masih ada (mkdirs idempotent).
+            val homeRoot = File(rootfs, "root")
+            if (!homeRoot.isDirectory && homeRoot.mkdirs()) {
+                actions.add("buat ulang direktori root (HOME)")
+                emitProgress("repair", 90, "buat ulang direktori root (HOME)")
+            }
+
+            emitProgress("repair", 100, "selesai: ${actions.size} perbaikan")
+            // rootfsStatus pasca-perbaikan — Dart mendapat status JUJUR
+            // (marker stale sudah dihapus) dalam satu balasan.
+            result.successJson(JSONObject()
+                .put("ok", true)
+                .put("actions", org.json.JSONArray(actions))
+                .put("installed", rootfsStatus()))
+        } catch (t: Throwable) {
+            Log.e(TAG, "repairEnvironment gagal", t)
+            result.successJson(okError(t))
+        }
+    }
+
+    /**
+     * K5(a): scan direktori /proc (file "cmdline" tiap PID), kumpulkan PID
+     * yang cmdline-nya memuat "libproot.so" (proot berjalan dari
+     * nativeLibraryDir app kita; app sendiri tidak memuat string itu di
+     * cmdline-nya). Skip proses milik handle ini (pid field) supaya repair
+     * saat server hidup tidak bunuh diri sendiri. Return daftar string aksi
+     * "orphan pid=X dibunuh".
+     */
+    private fun killOrphanProot(): List<String> {
+        val actions = mutableListOf<String>()
+        val procDir = File("/proc")
+        val dirs = procDir.listFiles() ?: return actions
+        val ownPid = pid
+        for (d in dirs) {
+            val pidStr = d.name
+            if (!pidStr.all { it.isDigit() } || pidStr.isEmpty()) continue
+            val pidInt = try { pidStr.toInt() } catch (_: Throwable) { continue }
+            if (pidInt <= 0 || pidInt == ownPid) continue
+            val cmdline = try {
+                String(java.nio.file.Files.readAllBytes(File(d, "cmdline").toPath()), Charsets.UTF_8)
+            } catch (_: Throwable) {
+                continue
+            }
+            if (cmdline.contains("libproot.so")) {
+                var killed = false
+                // Coba kill biner (ada di PATH) → fallback android.os.Process.
+                try {
+                    ProcessBuilder("sh", "-c", "kill -9 $pidInt 2>/dev/null").start().waitFor(2, TimeUnit.SECONDS)
+                    killed = true
+                } catch (_: Throwable) {
+                }
+                if (!killed) {
+                    try {
+                        android.os.Process.sendSignal(pidInt, 9)
+                        killed = true
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (killed) {
+                    actions.add("orphan pid=$pidInt dibunuh (libproot.so)")
+                    emitProgress("repair", 10, "orphan proot pid=$pidInt dibunuh")
+                }
+            }
+        }
+        return actions
+    }
+
+    // --- serverLogTail (K6) -------------------------------------------------
+    // Baca 100 baris terakhir server.log → {ok, lines:[...]} — dipakai UI
+    // Log server (diagnosa kegagalan start tanpa adb logcat).
+    private fun serverLogTail(result: MethodChannel.Result) {
+        try {
+            val lines = serverLogTailLines(SERVER_LOG_TAIL_LINES)
+            result.successJson(JSONObject()
+                .put("ok", true)
+                .put("lines", org.json.JSONArray(lines)))
         } catch (t: Throwable) {
             result.successJson(okError(t))
         }
@@ -1972,6 +2485,10 @@ class RuntimePlugin(private val context: Context) {
     // --- httpProxy ----------------------------------------------------------
     // arg: {method, path, body, headers}
     // Dipakai juga oleh HttpProxyPlugin (channel sama).
+    // K7 (bug G): guard `!isServerRunning` kini balas status 503 + body JSON
+    // rapi (hint tab Runtime), bukan status 0 + "server belum berjalan" mentah;
+    // request ke server selalu menyuntik Authorization Basic otomatis (dari
+    // password yang diparse startServer) bila pemanggil belum menyertakannya.
     fun httpProxy(arg: Any?, result: MethodChannel.Result) {
         try {
             // Map Dart (codec) kini terbaca langsung; String JSON pun masih
@@ -1986,10 +2503,10 @@ class RuntimePlugin(private val context: Context) {
                 // body = STRING JSON (kontrak ProxyResponse.body Dart) — bukan
                 // Map nested, supaya Dart bisa jsonDecode langsung.
                 result.successJson(JSONObject()
-                    .put("status", 0)
+                    .put("status", 503)
                     .put("body", JSONObject()
                         .put("ok", false)
-                        .put("error", "server belum berjalan")
+                        .put("error", "Server opencode tidak berjalan — tekan Mulai Server di tab Runtime.")
                         .toString()))
                 return
             }
@@ -2003,6 +2520,13 @@ class RuntimePlugin(private val context: Context) {
             while (keys.hasNext()) {
                 val k = keys.next()
                 c.setRequestProperty(k, headersJson.optString(k))
+            }
+            // K7: suntik Authorization Basic bila pemanggil tidak menyertakan
+            // (Dart lama tidak tahu password — tidak pernah dikirim ke sana).
+            if (serverAuth != null) {
+                val hasAuth = headersJson.keys().asSequence()
+                    .any { it.equals("Authorization", ignoreCase = true) }
+                if (!hasAuth) c.setRequestProperty("Authorization", serverAuth!!)
             }
             val bodyStr = when (body) {
                 null -> null

@@ -1,6 +1,9 @@
 import 'package:flutter/foundation.dart';
 
 /// Tahap siklus hidup runtime lingkungan (rootfs + server opencode).
+/// Tahap `repair` (kontrak baru: perbaikan lingkungan via repairEnvironment)
+/// tidak termuat sebagai nilai enum — event mentahnya tetap dibawa
+/// [ProgressEvent.rawStage] dan ditampilkan apa adanya oleh UI.
 enum RuntimeStage {
   idle,
   downloading,
@@ -151,7 +154,7 @@ class RootfsStatus {
   }
 }
 
-/// Snapshot status server opencode (metode `serverStatus`).
+/// Snapshot status server opencode (metode `serverStatus` / `startServer`).
 @immutable
 class ServerStatus {
   const ServerStatus({
@@ -159,6 +162,11 @@ class ServerStatus {
     required this.pid,
     required this.port,
     required this.upMs,
+    this.alive = false,
+    this.lastDetail = '',
+    this.restarts = 0,
+    this.version = '',
+    this.ready = false,
   });
 
   factory ServerStatus.fromJson(Map<String, dynamic> json) {
@@ -170,6 +178,20 @@ class ServerStatus {
       pid: _asInt(json['pid']),
       port: _asInt(json['port']),
       upMs: _asInt(json['upMs']),
+      // Kontrak Kotlin baru: `alive` (proses hidup menurut supervisor),
+      // `lastDetail` (detail healthcheck terakhir), `restarts` (jumlah
+      // auto-restart). Semua default aman bila absent — Kotlin lama yang
+      // hanya mengirim {running,pid,port,upMs} tetap kompatibel.
+      alive: json['alive'] == true,
+      lastDetail: _asString(json['lastDetail']),
+      restarts: _asInt(json['restarts']),
+      // `startServer` (kontrak baru) mengirim `version` + `ready`; string
+      // JSON kosong berarti tidak dikirim (Kotlin lama). `ready` eksplisit
+      // (true/false) dihormati; key absent (Kotlin lama) → ikut [running].
+      version: _asString(json['version']),
+      ready: json.containsKey('ready')
+          ? json['ready'] == true
+          : (json['running'] == true || json['ok'] == true),
     );
   }
 
@@ -177,6 +199,24 @@ class ServerStatus {
   final int pid;
   final int port;
   final int upMs;
+
+  /// Proses server masih hidup menurut supervisor Kotlin (kontrak baru) —
+  /// false bila field absent (Kotlin lama, cukup memakai [running]).
+  final bool alive;
+
+  /// Detail healthcheck terakhir dari Kotlin (mis. pesan galat `/api/info`)
+  /// — kosong bila absent. Dipakai log galat saat server gagal start.
+  final String lastDetail;
+
+  /// Jumlah auto-restart yang dilakukan Kotlin (kontrak baru) — 0 default.
+  final int restarts;
+
+  /// Versi opencode yang dilaporkan native — kosong bila absent.
+  final String version;
+
+  /// Balasan `startServer` baru: server siap menerima permintaan. Default
+  /// mengikuti [running] supaya kontrak lama (tanpa key) tetap berarti siap.
+  final bool ready;
 
   /// Durasi hidup server sebagai teks ringkas (mm:dd/jam) untuk kartu status.
   String get uptimeLabel {
@@ -195,6 +235,8 @@ class ServerStatus {
     if (v is num) return v.toInt();
     return int.tryParse(v.toString()) ?? 0;
   }
+
+  static String _asString(Object? v) => v == null ? '' : v.toString();
 }
 
 /// Satu event kemajuan instalasi dari EventChannel `oagents/progress`.

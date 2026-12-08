@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:oagents/models/api_result.dart';
 import 'package:oagents/models/chat_message.dart';
 import 'package:oagents/services/opencode_client.dart';
+import 'package:oagents/services/runtime_bridge.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Pengendali percakapan: kirim prompt → streaming SSE → teks partial
@@ -17,10 +18,54 @@ class ChatController extends ChangeNotifier {
   ChatController({
     required this.client,
     SharedPreferences? prefs,
-  }) : _prefs = prefs;
+    RuntimeBridge? runtimeBridge,
+  })  : _prefs = prefs,
+        _runtimeBridge = runtimeBridge;
 
   final OpencodeClient client;
   SharedPreferences? _prefs;
+
+  /// Bridge runtime untuk guard "server berjalan" sebelum kirim prompt —
+  /// null bila layar chat dipakai tanpa runtime (mode uji/self-test).
+  RuntimeBridge? _runtimeBridge;
+
+  /// Menyuntik bridge runtime (dipanggil dari main setelah Provider siap).
+  set runtimeBridge(RuntimeBridge? bridge) {
+    _runtimeBridge = bridge;
+  }
+
+  /// Apakah server opencode berjalan — hasil cache [checkServerRunning].
+  /// null berarti belum diperiksa; dipakai guard [sendPrompt]/[resendFailed].
+  bool? _serverRunning;
+
+  /// Notifikasi dari HomeScreen saat polling mendeteksi perubahan status
+  /// server — memicu ensureSession ulang bila server baru hidup.
+  void onServerRunningChanged(bool running) {
+    if (_serverRunning == running) return;
+    final wasDown = _serverRunning == false;
+    _serverRunning = running;
+    if (running && wasDown) {
+      // Server kembali hidup — buka sesi bila belum ada (ChatScreen
+      // memanggil ensureSession saat pertama dibuka dengan server hidup).
+      unawaited(ensureSession());
+    }
+    notifyListeners();
+  }
+
+  /// Cek status server lewat [RuntimeBridge.serverStatus] — false bila
+  /// bridge tidak tersedia (mode uji) ATAU kanal melempar.
+  Future<bool> checkServerRunning() async {
+    final bridge = _runtimeBridge;
+    if (bridge == null) return _serverRunning ?? true;
+    try {
+      final s = await bridge.serverStatus();
+      _serverRunning = s.running;
+      return s.running;
+    } on BridgeException catch (e) {
+      debugPrint('serverStatus gagal: $e');
+      return false;
+    }
+  }
 
   static const String _lastSessionKey = 'oagents.lastSession';
 
@@ -166,6 +211,10 @@ class ChatController extends ChangeNotifier {
   // ---------------------------------------------------------- kirim
 
   /// Mengirim prompt pengguna, lalu men-stream balasan SSE.
+  ///
+  /// Guard server (D3): bila server opencode tidak berjalan, pesan user
+  /// TETAP ditambahkan lalu ditandai `error:true` supaya tombol "Kirim
+  /// ulang" muncul — bukan kartu galat system saja.
   Future<void> sendPrompt(String text) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty || _sending) return;
@@ -180,6 +229,19 @@ class ChatController extends ChangeNotifier {
     _sending = true;
     notifyListeners();
 
+    // Guard: server tidak berjalan → tandai pesan user terakhir gagal
+    // (tombol Kirim ulang muncul di bubble) — tanpa memanggil API.
+    if (!await checkServerRunning()) {
+      _sending = false;
+      _markLastUserMessageFailed();
+      _addStatus(
+        'Server belum berjalan — pesan ditandai gagal terkirim. Tekan '
+        'Mulai Server di tab Runtime, lalu "Kirim ulang".',
+        error: true,
+      );
+      return;
+    }
+
     final res = await client.sendPrompt(sessionId, trimmed);
     switch (res) {
       case ApiOk():
@@ -189,11 +251,44 @@ class ChatController extends ChangeNotifier {
           'Gagal mengirim prompt — $message. Cek server di tab Runtime.',
           error: true,
         );
+        _markLastUserMessageFailed();
     }
     _sending = false;
     notifyListeners();
     // Tunggu eksekusi selesai supaya indikator pending akurat.
     unawaited(_awaitCompletion(sessionId));
+  }
+
+  /// Kirim ulang pesan user yang gagal ([ChatMessage.error] true):
+  /// hapus pesan lama dari daftar lalu kirim ulang teksnya (guard
+  /// [_sending] — bila sedang mengirim, hapus saja tidak dilakukan).
+  Future<void> resendFailed(ChatMessage message) async {
+    if (_sending) return;
+    if (!_messages.any((m) => identical(m, message))) return;
+    removeMessage(message);
+    await sendPrompt(message.text);
+  }
+
+  /// Menghapus satu pesan dari daftar (dipakai tombol "Hapus" pada bubble
+  /// pesan user yang gagal terkirim) — tanpa menyentuh jaringan.
+  void removeMessage(ChatMessage message) {
+    _messages.removeWhere((m) => identical(m, message));
+    notifyListeners();
+  }
+
+  /// Menandai pesan user TERAKHIR sebagai gagal terkirim (error:true)
+  /// dipanggil saat [sendPrompt] gagal — tombol "Kirim ulang" + "Hapus"
+  /// muncul di bawah bubble tersebut. Pesan system galat tetap ditambahkan
+  /// terpisah oleh pemanggil supaya konteksnya jelas.
+  void _markLastUserMessageFailed() {
+    for (var i = _messages.length - 1; i >= 0; i--) {
+      final m = _messages[i];
+      if (m.role == ChatRole.user && !m.error) {
+        _messages[i] = m.copyWith(error: true);
+        break;
+      }
+    }
+    notifyListeners();
   }
 
   Future<void> _awaitCompletion(String sessionId) async {

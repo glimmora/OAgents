@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'package:oagents/screens/chat_screen.dart';
 import 'package:oagents/screens/runtime_screen.dart';
 import 'package:oagents/screens/sessions_screen.dart';
+import 'package:oagents/services/chat_controller.dart';
 import 'package:oagents/services/runtime_bridge.dart';
 import 'package:oagents/theme.dart';
 
@@ -13,6 +14,10 @@ import 'package:oagents/theme.dart';
 /// Tab Runtime membawa badge titik status server (hijau = berjalan,
 /// merah = berhenti) yang di-refresh berkala supaya pengguna tahu
 /// kondisi server tanpa membuka tab Runtime.
+///
+/// Polling status server juga memberi tahu [ChatController] saat transisi
+/// mati → hidup (controller membuat sesi bila server kembali berjalan)
+/// dan [SessionsScreen] yang ikut menyegarkan daftar sesi lewat listener.
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -58,6 +63,13 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       final s = await bridge.serverStatus();
       if (!mounted) return;
+      // Notifikasi ChatController hanya saat transisi (bukan tiap poll):
+      // controller membuat sesi ketika server baru kembali berjalan,
+      // badge + refresh mengikuti state controller.
+      final wasRunning = _serverRunning;
+      if (wasRunning != s.running) {
+        context.read<ChatController?>()?.onServerRunningChanged(s.running);
+      }
       setState(() => _serverRunning = s.running);
     } catch (_) {
       // Galat polling tidak mengganggu navigasi; titik kembali abu.

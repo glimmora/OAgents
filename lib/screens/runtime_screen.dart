@@ -39,6 +39,12 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
   String? _error;
   Timer? _poll;
 
+  /// Langganan progressEvents PERMANEN — dipasang sekali di initState dan
+  /// bertahan selama layar hidup (bukan hanya saat install/impor). Event
+  /// tahap `booting`/`repair` dari native masuk Log bootstrap + kartu
+  /// progress meski tidak ada aksi install/impor berjalan.
+  StreamSubscription<ProgressEvent>? _progressSub;
+
   /// Gerbang anti-loop: pemasangan otomatis bundel cukup dicoba SEKALI per
   /// hidup layar (disetel sebelum invoke) supaya loop refresh/poll tidak
   /// memicu ulang pemasangan yang gagal.
@@ -49,14 +55,58 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
   @override
   void initState() {
     super.initState();
+    // Langganan permanen: event progress native (booting server, repair,
+    // instalasi, impor) selalu tercatat di log bootstrap layar ini.
+    // Dipasang di postFrameCallback supaya context.read<RuntimeBridge>()
+    // aman (provider belum tersedia sebelum frame pertama).
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _refreshAll();
+      if (!mounted) return;
+      _progressSub ??= _bridgeProgressSafe();
+      _refreshAll();
     });
+  }
+
+  /// Memasang langganan progressEvents — toleran galat kanal: native yang
+  /// belum mendaftarkan EventChannel tidak boleh mematikan layar.
+  StreamSubscription<ProgressEvent> _bridgeProgressSafe() {
+    try {
+      return _bridge.progressEvents().listen(_onPermanentProgress,
+          onError: (Object e) {
+        debugPrint('progressEvents error: $e');
+      });
+    } catch (e) {
+      debugPrint('progressEvents tidak tersedia: $e');
+      return const Stream<ProgressEvent>.empty().listen((_) {});
+    }
+  }
+
+  /// Handler event progress permanen: `booting`/`repair` (dan tahap lain
+  /// saat tidak sedang install/impor) masuk log bootstrap; kartu progress
+  /// juga diperbarui supaya pengguna melihat tahap berjalan.
+  void _onPermanentProgress(ProgressEvent ev) {
+    if (!mounted) return;
+    final numbers = _progressNumbers(ev);
+    _logAdd(
+      '${ev.displayLabel} ${ev.pct}% — '
+      '${numbers ?? (ev.detail.isEmpty ? 'berjalan' : ev.detail)}',
+    );
+    // Event booting/repair hanya memperbarui kartu bila tidak ada
+    // instalasi/impor yang sedang mengendalikan progresnya sendiri
+    // (idempotent — event duplikat dari stream install tidak dobel).
+    if (!_busy || _rawStage.isEmpty) {
+      setState(() {
+        _stage = ev.stage;
+        _rawStage = ev.rawStage;
+        _pct = ev.pct;
+        _detail = ev.detail;
+      });
+    }
   }
 
   @override
   void dispose() {
     _poll?.cancel();
+    unawaited(_progressSub?.cancel());
     super.dispose();
   }
 
@@ -278,19 +328,41 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
       _detail = 'Menjalankan proot + opencode serve…';
     });
     _logAdd('Mulai server opencode.');
+    ServerStatus? finalStatus;
     try {
       final s = await _bridge.startServer();
-      _logAdd(
-        'Server berjalan — Port ${s.port} · PID ${s.pid} · '
-        'aktif ${s.uptimeLabel}.',
-      );
-      setState(() {
-        _server = s;
-        _stage = s.running ? RuntimeStage.ready : RuntimeStage.error;
-        _detail = s.running
-            ? 'Server siap menerima permintaan.'
-            : 'Server tidak melaporkan berjalan.';
-      });
+      // Kontrak baru: balasan startServer membawa `ready` — bila native
+      // sudah menyatakan siap (ready) tidak perlu polling. Bila belum,
+      // POLL serverStatus sampai benar-benar running (maks 20 × 1 dtk)
+      // SEBELUM mencetak log "Server berjalan" supaya pesan itu hanya
+      // muncul saat server sungguhan hidup.
+      var cur = s;
+      if (!s.ready) {
+        cur = await _pollUntilRunning(maxAttempts: 20);
+      }
+      if (cur.running) {
+        _logAdd(
+          'Server berjalan — Port ${cur.port} · PID ${cur.pid} · '
+          'aktif ${cur.uptimeLabel}.',
+        );
+        setState(() {
+          _server = cur;
+          _stage = RuntimeStage.ready;
+          _detail = 'Server siap menerima permintaan.';
+        });
+      } else {
+        // Gagal mencapai running setelah polling: log galat + lastDetail
+        // dari Kotlin (detail healthcheck terakhir) supaya jelas kenapa.
+        final why =
+            cur.lastDetail.isEmpty ? 'status: tidak running' : cur.lastDetail;
+        _logAdd('Galat: server tidak mencapai berjalan — $why');
+        setState(() {
+          _server = cur;
+          _error = 'Server tidak berjalan — $why';
+          _stage = RuntimeStage.error;
+        });
+      }
+      finalStatus = cur;
     } on BridgeException catch (e) {
       _logAdd('Galat: ${e.message}');
       setState(() {
@@ -302,7 +374,35 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
         _busy = false;
         _busyLabel = '';
       });
+      // Status resmi dari refresh (bukan hasil polling) supaya kartu
+      // akurat — kecuali polling sudah membuktikan running.
       await _refreshServer();
+      if (mounted && finalStatus != null && finalStatus.running) {
+        setState(() => _server = finalStatus);
+      }
+    }
+  }
+
+  /// Polling `serverStatus` sampai `running` — maks [maxAttempts] kali
+  /// jeda 1 detik (native proot + opencode perlu waktu boot). Mengembalikan
+  /// status terakhir yang dibaca; galat kanal di-degradasi jadi status
+  /// kosong (running false) supaya tetap ada jawaban, bukan lemparan.
+  Future<ServerStatus> _pollUntilRunning({int maxAttempts = 20}) async {
+    for (var i = 0; i < maxAttempts; i++) {
+      await Future<void>.delayed(const Duration(seconds: 1));
+      if (!mounted) break;
+      try {
+        final s = await _bridge.serverStatus();
+        if (s.running) return s;
+      } on BridgeException catch (e) {
+        debugPrint('poll serverStatus gagal: $e');
+      }
+    }
+    // Satu pembacaan terakhir (atau status kosong bila kanal bermasalah).
+    try {
+      return await _bridge.serverStatus();
+    } on BridgeException {
+      return const ServerStatus(running: false, pid: 0, port: 0, upMs: 0);
     }
   }
 
@@ -328,6 +428,82 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
         _busyLabel = '';
       });
       await _refreshServer();
+    }
+  }
+
+  /// `repairEnvironment` — tombol "Perbaiki Lingkungan": native memeriksa &
+  /// memperbaiki lingkungan (bit eksekusi, symlink, integritas, restart
+  /// server mati). Daftar aksi yang dilakukan ditampilkan di Log bootstrap;
+  /// event tahap `repair` masuk lewat langganan progress permanen.
+  Future<void> _repair() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _busyLabel = 'Memperbaiki…';
+      _error = null;
+      _rawStage = 'repair';
+      _detail = 'Memeriksa & memperbaiki lingkungan…';
+    });
+    _logAdd('Perbaiki lingkungan dimulai.');
+    try {
+      final res = await _bridge.repairEnvironment();
+      if (res.actions.isEmpty) {
+        _logAdd('Perbaiki selesai — lingkungan sehat, tidak ada tindakan.');
+      } else {
+        for (final action in res.actions) {
+          _logAdd('Perbaiki: $action');
+        }
+        _logAdd('Perbaiki selesai — ${res.actions.length} tindakan.');
+      }
+    } on BridgeException catch (e) {
+      _logAdd('Galat: ${e.message}');
+      setState(() => _error = e.message);
+    } finally {
+      setState(() {
+        _busy = false;
+        _busyLabel = '';
+        _rawStage = '';
+        _detail = '';
+      });
+      // Status lingkungan + server diperbarui setelah perbaikan (repair
+      // bisa memulai ulang server yang mati).
+      await _refreshAll();
+    }
+  }
+
+  /// `serverLogTail` — tombol "Lihat Log Server": ambil 100 baris terakhir
+  /// log server opencode dari native lalu tampilkan di dialog scrollable.
+  /// Log kosong → pesan jelas (bukan dialog kosong); galat kanal → kartu
+  /// galat idiom existing (tanpa popup SnackBar).
+  Future<void> _showServerLog() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _busyLabel = 'Membaca log…';
+      _error = null;
+    });
+    try {
+      final tail = await _bridge.serverLogTail();
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => _ServerLogDialog(lines: tail.lines),
+      );
+      _logAdd(
+        tail.lines.isEmpty
+            ? 'Log server kosong — server belum menghasilkan keluaran.'
+            : 'Log server dibaca (${tail.lines.length} baris terakhir).',
+      );
+    } on BridgeException catch (e) {
+      _logAdd('Galat: ${e.message}');
+      if (mounted) setState(() => _error = e.message);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyLabel = '';
+        });
+      }
     }
   }
 
@@ -601,6 +777,11 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
                   label: const Text('Impor paket…'),
                 ),
                 FilledButton.tonalIcon(
+                  // Busy-guard: null saat _busy — tombol tak bisa ditekan
+                  // ganda saat startServer/polling berjalan; IKON berubah
+                  // jadi spinner supaya loading jelas terlihat (label
+                  // tetap "Mulai Server" — kartu busy atas memunculkan
+                  // label "Menjalankan…" yang berjalan).
                   onPressed: _busy || !(rootfs?.installed ?? false)
                       ? null
                       : _startServer,
@@ -608,7 +789,13 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
                     foregroundColor: ZPalette.primary,
                     backgroundColor: ZPalette.primary.withOpacity(0.15),
                   ),
-                  icon: const Icon(Icons.play_arrow, size: 18),
+                  icon: _busy && _stage == RuntimeStage.booting
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.play_arrow, size: 18),
                   label: const Text('Mulai Server'),
                 ),
                 OutlinedButton.icon(
@@ -620,6 +807,30 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
                   ),
                   icon: const Icon(Icons.stop, size: 18),
                   label: const Text('Hentikan'),
+                ),
+                // Perbaiki Lingkungan (Repair) — kontrak baru: native
+                // memeriksa & memperbaiki bit eksekusi/symlink/restart;
+                // aksi yang dilakukan tampil di Log bootstrap.
+                OutlinedButton.icon(
+                  onPressed: _busy ? null : _repair,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: ZPalette.warning,
+                    side: const BorderSide(color: ZPalette.warning),
+                  ),
+                  icon: const Icon(Icons.build_outlined, size: 18),
+                  label: const Text('Perbaiki Lingkungan'),
+                ),
+                // Lihat Log Server — 100 baris terakhir log opencode di
+                // dialog scrollable; selalu tersedia (log tetap ada
+                // meski server berhenti).
+                OutlinedButton.icon(
+                  onPressed: _busy ? null : _showServerLog,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: ZPalette.primary,
+                    side: const BorderSide(color: ZPalette.primary),
+                  ),
+                  icon: const Icon(Icons.article_outlined, size: 18),
+                  label: const Text('Lihat Log Server'),
                 ),
               ],
             ),
@@ -707,6 +918,55 @@ class _LogCard extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Dialog "Lihat Log Server": 100 baris terakhir log opencode monospace
+/// dalam daftar scrollable (tinggi maks 70% layar) + tombol Tutup.
+/// Baris kosong → pesan jelas, bukan dialog hampa.
+class _ServerLogDialog extends StatelessWidget {
+  const _ServerLogDialog({required this.lines});
+
+  final List<String> lines;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Log server opencode'),
+      content: SizedBox(
+        width: double.maxFinite,
+        height: MediaQuery.of(context).size.height * 0.7,
+        child: lines.isEmpty
+            ? const Center(
+                child: Text(
+                  'Belum ada baris log — server belum menghasilkan '
+                  'keluaran (atau server belum pernah dijalankan).',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: ZPalette.darkMuted,
+                  ),
+                ),
+              )
+            : ListView.builder(
+                itemCount: lines.length,
+                itemBuilder: (context, i) => Text(
+                  lines[i],
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11,
+                    color: ZPalette.darkMuted,
+                    height: 1.5,
+                  ),
+                ),
+              ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Tutup'),
+        ),
+      ],
     );
   }
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -5,6 +7,7 @@ import 'package:oagents/models/api_result.dart';
 import 'package:oagents/models/session_summary.dart';
 import 'package:oagents/services/chat_controller.dart';
 import 'package:oagents/services/opencode_client.dart';
+import 'package:oagents/services/runtime_bridge.dart';
 import 'package:oagents/theme.dart';
 import 'package:oagents/widgets/status_card.dart';
 
@@ -28,13 +31,73 @@ class _SessionsScreenState extends State<SessionsScreen> {
   String? _error;
   DateTime _lastRefresh = DateTime.now();
 
+  /// Status server opencode dari RuntimeBridge — null berarti belum
+  /// diketahui. Dipakai gerbang tombol buat sesi (disabled saat server
+  /// tak berjalan) + pemicu refresh saat server kembali berjalan.
+  bool? _serverRunning;
+
+  /// Status server pada refresh terakhir — pembanding transisi mati→hidup.
+  bool _wasServerRunning = false;
+
+  Timer? _serverPoll;
+
   @override
   void initState() {
     super.initState();
     _refresh();
+    // Status server dicek sekali setelah frame pertama (provider siap),
+    // lalu di-poll ringan tiap 5 dtk — saat transisi mati → hidup,
+    // daftar sesi disegarkan otomatis (server yang kembali memberi
+    // jawaban, tidak menampilkan galat lama).
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _checkServerStatus();
+    });
+    _serverPoll = Timer.periodic(const Duration(seconds: 5), (_) {
+      _checkServerStatus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _serverPoll?.cancel();
+    super.dispose();
   }
 
   OpencodeClient get _client => context.read<OpencodeClient>();
+
+  RuntimeBridge? get _bridge {
+    try {
+      return context.read<RuntimeBridge?>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Cek status server lewat bridge; true hanya bila `running`. Bila bridge
+  /// tak tersedia (mode uji tanpa provider) dianggap true supaya tombol
+  /// buat sesi tetap aktif — perilaku lama utuh.
+  Future<bool> _checkServerStatus() async {
+    if (!mounted) return _serverRunning ?? false;
+    final bridge = _bridge;
+    if (bridge == null) return _serverRunning ?? true;
+    try {
+      final s = await bridge.serverStatus();
+      if (!mounted) return s.running;
+      if (s.running && !_wasServerRunning) {
+        // Transisi mati → hidup: segarkan daftar sesi otomatis.
+        _wasServerRunning = true;
+        setState(() => _serverRunning = true);
+        unawaited(_refresh());
+      } else {
+        _wasServerRunning = s.running;
+        setState(() => _serverRunning = s.running);
+      }
+      return s.running;
+    } catch (_) {
+      if (mounted) setState(() => _serverRunning = null);
+      return false;
+    }
+  }
 
   Future<void> _refresh() async {
     setState(() {
@@ -150,27 +213,63 @@ class _SessionsScreenState extends State<SessionsScreen> {
         ),
       ),
       // FAB chat baru — lingkaran gradient brand (chat baru di Sesi).
-      floatingActionButton: Container(
-        width: 56,
-        height: 56,
-        decoration: const BoxDecoration(
-          shape: BoxShape.circle,
-          gradient: ZPalette.brandGradient,
-        ),
-        child: FloatingActionButton(
-          onPressed: () {
-            // Tanpa logika navigasi baru: FAB memicu segarkan daftar sesi
-            // (sumber data sama dengan tombol AppBar) supaya tetap aman.
-            _refresh();
-          },
-          tooltip: 'Segarkan & muat sesi terbaru',
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          foregroundColor: Colors.white,
-          child: const Icon(Icons.add, size: 26),
-        ),
+      // Saat server tak berjalan FAB di-DISABLE dengan hint jelas (tooltip
+      // + baris kecil di kartu status atas) — membuat sesi butuh server.
+      floatingActionButton: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          if (_serverRunning == false)
+            const Padding(
+              padding: EdgeInsets.only(right: 4, bottom: 6),
+              child: Text(
+                'Server tak berjalan — sesi baru dinonaktifkan',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: ZPalette.danger,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          Container(
+            width: 56,
+            height: 56,
+            decoration: const BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: ZPalette.brandGradient,
+            ),
+            child: FloatingActionButton(
+              onPressed: _serverRunning == false
+                  ? null
+                  : () {
+                      // FAB membuat sesi baru lewat ChatController (dipakai
+                      // saat berjalan; refresh sebagai fallback tanpa server
+                      // aktif tetap aman — tombol tetap aktif bila status
+                      // belum diketahui/null).
+                      _newSession();
+                    },
+              tooltip: _serverRunning == false
+                  ? 'Server opencode tidak berjalan — tekan Mulai Server di '
+                      'tab Runtime'
+                  : 'Buat sesi baru',
+              backgroundColor: Colors.transparent,
+              elevation: 0,
+              foregroundColor: Colors.white,
+              child: const Icon(Icons.add, size: 26),
+            ),
+          ),
+        ],
       ),
     );
+  }
+
+  /// Aksi FAB "buat sesi": buat sesi baru lewat ChatController lalu
+  /// segarkan daftar. Dipanggil hanya saat server berjalan (gerbang FAB).
+  Future<void> _newSession() async {
+    final controller = context.read<ChatController>();
+    await controller.ensureSession();
+    if (!mounted) return;
+    await _refresh();
   }
 
   /// Waktu relatif Indonesia ("baru saja", "3 mnt lalu", "2 jam lalu").

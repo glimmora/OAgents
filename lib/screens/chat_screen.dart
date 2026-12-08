@@ -28,6 +28,28 @@ class _ChatScreenState extends State<ChatScreen> {
   final ScrollController _scroll = ScrollController();
 
   @override
+  void initState() {
+    super.initState();
+    // D3: saat pertama dibuka, cek runtime — bila server berjalan dan sesi
+    // belum ada, buat sesi segera (tidak menunggu kiriman pertama).
+    // PostFrame: provider belum tersedia sebelum frame pertama.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _ensureSessionIfServerUp(context.read<ChatController>());
+    });
+  }
+
+  /// Membuat sesi bila server berjalan tapi sesi belum ada — sekali per
+  /// hidup layar (penanda). Galat kanal di-degradasi (checkServerRunning
+  /// mengembalikan false) sehingga tidak pernah melempar.
+  Future<void> _ensureSessionIfServerUp(ChatController c) async {
+    if (c.sessionId != null) return;
+    final running = await c.checkServerRunning();
+    if (!mounted || !running) return;
+    await c.ensureSession();
+  }
+
+  @override
   void dispose() {
     _input.dispose();
     _scroll.dispose();
@@ -109,10 +131,21 @@ class _ChatScreenState extends State<ChatScreen> {
                     controller: _scroll,
                     padding: const EdgeInsets.only(top: 8, bottom: 8),
                     itemCount: controller.messages.length,
-                    itemBuilder: (context, i) => _MessageTile(
-                      message: controller.messages[i],
-                      onDecision: controller.decidePermission,
-                    ),
+                    itemBuilder: (context, i) {
+                      final m = controller.messages[i];
+                      return _MessageTile(
+                        message: m,
+                        onDecision: controller.decidePermission,
+                        // Callback tombol aksi hanya untuk pesan user yang
+                        // gagal terkirim — tile merender Kirim ulang/Hapus.
+                        onResend: (m.error && m.role == ChatRole.user)
+                            ? controller.resendFailed
+                            : null,
+                        onRemove: (m.error && m.role == ChatRole.user)
+                            ? controller.removeMessage
+                            : null,
+                      );
+                    },
                   ),
           ),
           _InputBar(
@@ -277,10 +310,22 @@ class _EmptyChatView extends StatelessWidget {
 }
 
 class _MessageTile extends StatelessWidget {
-  const _MessageTile({required this.message, required this.onDecision});
+  const _MessageTile({
+    required this.message,
+    required this.onDecision,
+    this.onResend,
+    this.onRemove,
+  });
 
   final ChatMessage message;
   final Future<void> Function(PermissionRequest, bool) onDecision;
+
+  /// Callback tombol "Kirim ulang" pada bubble user yang gagal terkirim —
+  /// null (tombol tidak dirender) untuk pesan non-error.
+  final Future<void> Function(ChatMessage)? onResend;
+
+  /// Callback tombol "Hapus" pada bubble user yang gagal terkirim.
+  final void Function(ChatMessage)? onRemove;
 
   @override
   Widget build(BuildContext context) {
@@ -301,6 +346,7 @@ class _MessageTile extends StatelessWidget {
       );
     }
     final isUser = message.role == ChatRole.user;
+    final failed = isUser && message.error;
     // Bubble ZAgents: pengirim gradient brand radius 18/18/18/6 (pojok
     // kanan-bawah tajam), asisten surfaceAlt + border 1px radius
     // 18/18/6/18; label peran mini di atas tiap bubble.
@@ -315,7 +361,13 @@ class _MessageTile extends StatelessWidget {
         decoration: BoxDecoration(
           gradient: isUser ? ZPalette.brandGradient : null,
           color: isUser ? null : ZPalette.darkSurfaceAlt,
-          border: isUser ? null : Border.all(color: ZPalette.darkBorder),
+          // Pesan user gagal terkirim: border merah scheme.error mengganti
+          // gradient — penanda visual jelas di samping ikon & label.
+          border: isUser
+              ? (failed
+                  ? Border.all(color: Theme.of(context).colorScheme.error)
+                  : null)
+              : Border.all(color: ZPalette.darkBorder),
           borderRadius: BorderRadius.only(
             topLeft: const Radius.circular(18),
             topRight: const Radius.circular(18),
@@ -326,16 +378,40 @@ class _MessageTile extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              isUser ? 'Anda' : 'Agent',
-              style: TextStyle(
-                color: isUser
-                    ? Colors.white.withOpacity(0.75)
-                    : ZPalette.darkMuted,
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.3,
-              ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  isUser ? 'Anda' : 'Agent',
+                  style: TextStyle(
+                    color: isUser
+                        ? Colors.white.withOpacity(0.75)
+                        : ZPalette.darkMuted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+                // Ikon + label "gagal terkirim" di samping label peran —
+                // hanya untuk pesan user yang error.
+                if (failed) ...[
+                  const SizedBox(width: 6),
+                  Icon(
+                    Icons.error_outline,
+                    size: 13,
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                  const SizedBox(width: 3),
+                  Text(
+                    'gagal terkirim',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ],
             ),
             const SizedBox(height: 4),
             if (message.text.isNotEmpty)
@@ -376,6 +452,40 @@ class _MessageTile extends StatelessWidget {
                 child: SizedBox(
                   width: 34,
                   child: LinearProgressIndicator(minHeight: 3),
+                ),
+              ),
+            // Tombol aksi pesan gagal — DI BAWAH bubble user (row
+            // TextButton.icon compact): Kirim ulang → controller.resend,
+            // Hapus → controller.removeMessage.
+            if (failed && onResend != null && onRemove != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextButton.icon(
+                      onPressed: () => onResend!(message),
+                      icon: const Icon(Icons.refresh, size: 15),
+                      label: const Text('Kirim ulang'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: Theme.of(context).colorScheme.error,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 32),
+                        textStyle: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () => onRemove!(message),
+                      icon: const Icon(Icons.delete_outline, size: 15),
+                      label: const Text('Hapus'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: ZPalette.darkMuted,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 32),
+                        textStyle: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
                 ),
               ),
           ],

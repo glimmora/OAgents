@@ -158,12 +158,19 @@ class OpencodeClient {
   /// proxy berulang dan menyuapkan body ke [SseParser]; bila proxy
   /// mengembalikan galat, jeda lalu ulangi. Kursor `after` menyambung
   /// event yang sudah dibaca pada percobaan sebelumnya.
+  ///
+  /// Kontrak baru: `httpProxy` saat server mati membalas status 503 —
+  /// retry berlanjut seperti galat 5xx lain. Status 0 (proxy gagal total /
+  /// bentuk lama) TIDAK diulang selamanya: galat jelas dilaporkan lewat
+  /// [onRetry] dan aliran BERHENTI setelah maksimal 3 percobaan backoff —
+  /// pemanggil (ChatController) menampilkan kartu galat.
   Stream<Map<String, dynamic>> followLog(
     String sessionId, {
     String? after,
     void Function(String detail)? onRetry,
   }) async* {
     String? cursor = after;
+    var zeroStatusRetries = 0;
     while (true) {
       final path = StringBuffer('/api/session/$sessionId/log?follow=true');
       if (cursor != null && cursor.isNotEmpty) path.write('&after=$cursor');
@@ -176,6 +183,15 @@ class OpencodeClient {
         continue;
       }
       if (res.status == 404) return; // sesi hilang — berhenti mengikuti.
+      if (res.status == 0) {
+        // Proxy gagal total (server mati / kanal rusak) — galat jelas,
+        // maksimal 3 percobaan backoff lalu berhenti (bukan loop abadi).
+        zeroStatusRetries++;
+        onRetry?.call(_httpMessage(res));
+        if (zeroStatusRetries >= 3) return;
+        await Future<void>.delayed(followRetryDelay);
+        continue;
+      }
       if (res.status >= 500) {
         onRetry?.call('Server galat ${res.status}, mencoba ulang…');
         await Future<void>.delayed(followRetryDelay);
@@ -342,6 +358,9 @@ class OpencodeClient {
 
   static String _httpMessage(ProxyResponse res) {
     switch (res.status) {
+      case 0:
+        // Proxy gagal total (server belum jalan / kanal tidak merespons).
+        return 'Server tidak merespons — tekan Mulai Server di tab Runtime.';
       case 400:
         return 'Permintaan ditolak server (400).';
       case 401:
@@ -352,6 +371,9 @@ class OpencodeClient {
         return 'Konflik status sesi (409).';
       case 502:
         return 'Server gagal memuat skill (502).';
+      case 503:
+        // Kontrak baru: httpProxy membalas 503 saat server opencode mati.
+        return 'Server tidak merespons — tekan Mulai Server di tab Runtime.';
       default:
         final snippet =
             res.body.length > 160 ? res.body.substring(0, 160) : res.body;

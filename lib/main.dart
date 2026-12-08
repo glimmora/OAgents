@@ -78,6 +78,7 @@ class OAgentsApp extends StatelessWidget {
         ChangeNotifierProvider<ChatController>(
           create: (context) => ChatController(
             client: context.read<OpencodeClient>(),
+            runtimeBridge: context.read<RuntimeBridge>(),
           ),
         ),
         FutureProvider<SharedPreferences?>(

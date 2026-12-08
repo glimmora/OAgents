@@ -139,6 +139,139 @@ class RuntimePlugin(private val context: Context) {
         Log.i(TAG, "RuntimePlugin registered ($METHOD_CHANNEL, $PROGRESS_CHANNEL)")
     }
 
+    // --- B1: boot log ala dmesg/systemd ------------------------------------
+    // Tiap tahap boot memancarkan baris bernomor + durasi ms, format:
+    //   [  0.12s] (1/9) periksa libproot … OK
+    // Baris FAIL membawa sebab. Dart menampilkannya apa adanya di Log
+    // bootstrap (monospace) — pengguna melihat proses boot selangkah demi
+    // selangkah seperti booting PC Linux.
+    private fun bootLine(step: Int, total: Int, label: String, t0: Long, status: String, cause: String? = null) {
+        val secs = (System.currentTimeMillis() - t0) / 1000.0
+        val line = "[%5.2fs] (%d/%d) %s … %s".format(secs, step, total, label, status) +
+            (cause?.let { ": $it" } ?: "")
+        Log.i(TAG, "BOOT $line")
+        emitProgress("booting", (step * 100) / total, line)
+    }
+
+    /**
+     * B2/B4: pra-start — jalankan repairEnvironment (auto-fix) BILA ada
+     * tanda masalah (orphan proot, marker basi, biner non-exec, HOME
+     * hilang). Return daftar aksi perbaikan (kosong = bersih).
+     * Perbaikan identik repairEnvironment tapi TANPA result channel —
+     * dipakai ulang oleh auto-fix startServer.
+     */
+    private fun autoFixIfNeeded(): List<String> {
+        val actions = mutableListOf<String>()
+        try {
+            // (a) orphan proot selalu dibersihkan pra-start (murah + aman).
+            actions.addAll(killOrphanProot())
+            val rootfs = rootfsDir()
+            if (!rootfs.isDirectory) return actions
+            // (b) HOME rootfs.
+            val homeRoot = File(rootfs, "root")
+            if (!homeRoot.isDirectory && homeRoot.mkdirs()) {
+                actions.add("buat ulang direktori root (HOME)")
+            }
+            // (c) biner krusial harus exec.
+            for (rel in listOf("bin/sh", OPENCODE_RELATIVE_PATH)) {
+                val f = File(rootfs, rel)
+                if (f.isFile && !f.canExecute() && f.setExecutable(true, false)) {
+                    actions.add("chmod +x $rel")
+                }
+            }
+            // (d) symlink python3 rusak → buat ulang; target hilang → hapus marker.
+            val py3Marker = File(rootfs, "python3.version")
+            val py3 = File(rootfs, "usr/local/bin/python3")
+            if (py3Marker.isFile && !(py3.exists() && py3.canExecute())) {
+                val py312 = File(rootfs, "usr/local/bin/python3.12")
+                if (py312.isFile && py312.canExecute()) {
+                    try { py3.delete() } catch (_: Throwable) {}
+                    try {
+                        java.nio.file.Files.createSymbolicLink(py3.toPath(), java.nio.file.Paths.get("python3.12"))
+                        actions.add("buat ulang symlink usr/local/bin/python3 → python3.12")
+                    } catch (t: Throwable) {
+                        actions.add("gagal relink python3: ${t.message}")
+                    }
+                } else if (py3Marker.delete()) {
+                    actions.add("hapus marker python3.version (biner hilang)")
+                }
+            }
+            // (e) marker agent-browser basi.
+            val abMarker = File(rootfs, "agent-browser.version")
+            val abBin = File(rootfs, "bin/agent-browser")
+            if (abMarker.isFile && !abBin.isFile && abMarker.delete()) {
+                actions.add("hapus marker agent-browser.version (biner hilang)")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "autoFix pra-start melempar: ${t.message}")
+        }
+        return actions
+    }
+
+    /**
+     * B2: diag bisect — uji komponen proot satu per satu SEBELUM serve:
+     *   1. proot bisa spawn shell di rootfs (`/bin/sh -c 'echo ok'`)
+     *   2. opencode --version jalan (biner + libc OK)
+     * Return daftar baris hasil; baris pertama yang gagal = akar masalah.
+     */
+    private fun diagSteps(): List<String> {
+        val out = mutableListOf<String>()
+        val proot = prootBinary()
+        if (proot == null) {
+            out.add("libproot.so tidak ditemukan di nativeLibraryDir")
+            return out
+        }
+        // 1. shell test: `proot -0 -R rootfs /bin/sh -c "echo proot-ok"`
+        try {
+            val pb = ProcessBuilder(
+                proot.absolutePath, "-0", "-R", rootfsDir().absolutePath,
+                "/bin/sh", "-c", "echo proot-ok"
+            ).apply { environment().put("PROOT_NO_SECCOMP", "1") }
+            val p = pb.start()
+            val done = p.waitFor(8, TimeUnit.SECONDS)
+            val text = p.inputStream.bufferedReader().readText().trim()
+            if (!done) {
+                p.destroyForcibly()
+                out.add("proot shell TIMEOUT (8 dtk) — proot tidak bisa spawn /bin/sh")
+            } else if (text.contains("proot-ok")) {
+                out.add("proot + /bin/sh OK (echo proot-ok)")
+            } else {
+                val err = p.errorStream.bufferedReader().readText().trim().take(200)
+                out.add("proot shell GAGAL exit=${p.exitValue()} stderr='$err'")
+            }
+        } catch (t: Throwable) {
+            out.add("proot shell melempar: ${t.message}")
+        }
+        // 2. opencode --version.
+        try {
+            val pb = ProcessBuilder(
+                proot.absolutePath, "-0", "-R", rootfsDir().absolutePath,
+                "/bin/opencode", "--version"
+            ).apply {
+                environment().apply {
+                    put("HOME", "/root")
+                    put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                    put("PROOT_NO_SECCOMP", "1")
+                }
+            }
+            val p = pb.start()
+            val done = p.waitFor(15, TimeUnit.SECONDS)
+            val text = p.inputStream.bufferedReader().readText().trim().take(200)
+            if (!done) {
+                p.destroyForcibly()
+                out.add("opencode --version TIMEOUT (15 dtk)")
+            } else if (text.isNotEmpty()) {
+                out.add("opencode --version OK → $text")
+            } else {
+                val err = p.errorStream.bufferedReader().readText().trim().take(200)
+                out.add("opencode --version GAGAL stderr='$err'")
+            }
+        } catch (t: Throwable) {
+            out.add("opencode --version melempar: ${t.message}")
+        }
+        return out
+    }
+
     /**
      * Handler publik: HttpProxyPlugin mendaftar di channel yang sama dan
      * melimpahkan metode non-httpProxy kembali ke sini (chain-of-responsibility),
@@ -1694,6 +1827,7 @@ class RuntimePlugin(private val context: Context) {
     //     password; timeout → ok=false + tail server.log.
     //  E. stderr ikut disalurkan ke server.log (diagnosis exit PlatformError).
     private fun startServer(arg: Any?, result: MethodChannel.Result) {
+        val t0 = System.currentTimeMillis()
         try {
             val args = toJsonObject(arg)
             val port = args.optInt("port", DEFAULT_SERVER_PORT)
@@ -1701,11 +1835,23 @@ class RuntimePlugin(private val context: Context) {
             val workDirPath = args.optString("workDir")
             val envJson = args.optJSONObject("env") ?: JSONObject()
 
+            val total = 9 // jumlah tahap boot (B1)
+
+            // ---- (1/9) pra-kondisi: libproot + rootfs + opencode --------
+            bootLine(1, total, "periksa libproot.so", t0,
+                if (prootBinary() != null) "OK" else "FAIL",
+                if (prootBinary() == null) "belum ada di nativeLibraryDir (build CI build-proot)" else null)
             val proot = prootBinary()
                 ?: throw IllegalStateException("libproot.so belum ada di nativeLibraryDir (build CI build-proot)")
             val rootfs = rootfsDir()
             val opencode = opencodeBinary()
-            if (!opencode.exists() || !opencode.canExecute()) {
+            val ocOk = opencode.exists() && opencode.canExecute()
+            bootLine(1, total, "periksa rootfs+opencode", t0,
+                if (ocOk) "OK" else "FAIL",
+                if (ocOk) null else if (!opencode.exists())
+                    "rootfs/opencode belum terpasang — panggil installRootfs dulu"
+                else "bin/opencode tidak exec")
+            if (!ocOk) {
                 throw IllegalStateException("rootfs/opencode belum terpasang — panggil installRootfs dulu")
             }
             val workDir = if (workDirPath.isEmpty()) context.filesDir else File(workDirPath)
@@ -1715,32 +1861,44 @@ class RuntimePlugin(private val context: Context) {
             lastEnv = JSONObject(envJson.toString())
             lastWorkDir = workDir
 
-            // K1(a): $HOME di dalam rootfs harus ada sebelum pb.start() —
-            // proot "-0" fake-root memetakan /root ke rootfs/root; tanpa ini
-            // opencode exit-1 seketika di mkdir ~/.local/share/opencode/log.
-            val homeInRootfs = File(rootfs, "root")
-            if (!homeInRootfs.isDirectory && !homeInRootfs.mkdirs()) {
-                Log.w(TAG, "gagal membuat ${homeInRootfs.path} — coba lanjut")
+            // ---- (2/9) auto-fix pra-start (B4) -------------------------
+            val fixes = autoFixIfNeeded()
+            bootLine(2, total, "auto-fix lingkungan", t0,
+                if (fixes.isEmpty()) "OK (bersih)" else "FIX",
+                if (fixes.isEmpty()) null else fixes.joinToString("; "))
+            for (f in fixes) {
+                Log.i(TAG, "BOOT autofix: $f")
+                emitProgress("booting", (2 * 100) / total, "auto-fix: $f")
             }
 
-            // K4: pra-start bersih-bersih + TUNGGU port bebas — app-kill OS
-            // meninggalkan orphan proot memegang port (bug F) → start baru
-            // bind EADDRINUSE. Gagal → tetap lanjut dengan warn.
+            // ---- (3/9) bersih-bersih proses lama + port ----------------
             stopInternal(killForcibly = true)
             val free = waitUntilPortFree(port)
-            if (!free) {
-                Log.w(TAG, "port $port masih sibuk pra-start — lanjut memulai (mungkin bind gagal)")
-                lastDetail = "port $port masih sibuk pra-start"
-            }
+            bootLine(3, total, "hentikan proses lama / bebaskan port $port", t0,
+                if (free) "OK" else "WARN",
+                if (!free) "port masih sibuk — lanjut memulai (bind mungkin gagal)" else null)
+            if (!free) lastDetail = "port $port masih sibuk pra-start"
 
-            // K8: port terpakai proses LAIN (server opencode / proot orphan) →
-            // sinyal jelas SEBELUM pb.start(), bukan bind gagal senyap
-            // kemudian. Connect sukses = ada listener aktif. Dipanggil
-            // SETELAH stopInternal + tunggu port bebas supaya proses milik
-            // kita sendiri (mulai ulang) tidak dianggap penyusup
-            // (double-start tetap boleh).
+            // ---- (4/9) guard port penyusup (K8) -------------------------
             guardPortOccupied(port)
 
+            // ---- (5/9) siapkan HOME writable (K1a) ----------------------
+            val homeInRootfs = File(rootfs, "root")
+            val homeOk = homeInRootfs.isDirectory || homeInRootfs.mkdirs()
+            bootLine(5, total, "siapkan HOME /root di rootfs", t0,
+                if (homeOk) "OK" else "FAIL",
+                if (!homeOk) "tidak bisa membuat ${homeInRootfs.path} — opencode akan exit-1 di mkdir" else null)
+
+            // ---- (6/9) diag bisect proot+opencode (B2) ------------------
+            val diag = diagSteps()
+            val diagOk = diag.any { it.endsWith("OK (echo proot-ok)") } && diag.any { it.startsWith("opencode --version OK") }
+            for (d in diag) bootLine(6, total, "diagnostik", t0, "INFO", d)
+            if (!diag.any { it.endsWith("OK (echo proot-ok)") }) {
+                // proot rusak di perangkat ini — akar masalah pasti.
+                throw IllegalStateException("proot gagal menjalankan /bin/sh: ${diag.firstOrNull { it.contains("GAGAL") || it.contains("TIMEOUT") } ?: "tidak diketahui"}")
+            }
+
+            // ---- (7/9) mulai proses serve -------------------------------
             // Buka server.log BARU per sesi (append dipisah tahun).
             val logFile = serverLogFile()
             val logStream = openServerLogForStart(logFile)
@@ -1788,6 +1946,7 @@ class RuntimePlugin(private val context: Context) {
             lastVersion = ""
             lastDetail = "menunggu server siap (pid $pid, port $port)"
             watcherStop.set(false)
+            bootLine(7, total, "spawn proot+opencode serve (pid $pid)", t0, "OK")
 
             // K1(c)/(e): salurkan stdout ke server.log + logcat — password
             // "server password XXXX" di-parse ke field (thread pembaca),
@@ -1796,8 +1955,7 @@ class RuntimePlugin(private val context: Context) {
 
             startWatcher()
 
-            // K1(c): POLL /api/info dengan Basic auth — hanya balas ok setelah
-            // server benar-benar siap (bug C: balas ok sebelum siap).
+            // ---- (8/9) poll /api/info sampai siap ----------------------
             val probeStart = System.currentTimeMillis()
             val probed = pollServerReady(port, p)
             val ready = probed.second
@@ -1806,8 +1964,40 @@ class RuntimePlugin(private val context: Context) {
                 version = queryApiInfoVersion(port)
                 lastVersion = version
                 lastDetail = "server siap (pid $pid, port $port)"
-                emitProgress("booting", 100, "server opencode siap di port $port")
+                // B3: server hidup → foreground service + wake lock supaya
+                // tetap berjalan saat layar mati / Doze.
+                ServerForegroundService.start(context, "opencode v${version.ifEmpty { "siap" }} port $port")
             }
+            bootLine(8, total, "tunggu /api/info siap", t0,
+                if (ready) "OK" else "FAIL",
+                if (ready) "${(System.currentTimeMillis() - probeStart) / 1000.0}s" else
+                    if (!p.isAlive) "proses mati saat menunggu" else "tidak siap dalam ${(SERVER_START_POLL_ROUNDS * SERVER_START_POLL_DELAY_MS) / 1000} dtk")
+
+            // ---- (9/9) selesai / auto-fix ulang (B4) --------------------
+            if (!ready) {
+                // Sebab asli dari server.log — tampilkan barisnya langsung
+                // ke boot log supaya pengguna tidak perlu adb logcat.
+                val tail = serverLogTailLines(8)
+                for (l in tail) bootLine(9, total, "baris server.log", t0, "INFO", l)
+                val alreadyFixed = fixes.isNotEmpty()
+                if (!alreadyFixed) {
+                    // Auto-fix percobaan kedua: jalankan perbaikan penuh lalu
+                    // start ulang SATU kali (jangan melingkar).
+                    bootLine(9, total, "auto-fix ulang (repairEnvironment) + start ulang", t0, "FIX")
+                    val repairActions = autoFixIfNeeded()
+                    for (a in repairActions) bootLine(9, total, "perbaikan", t0, "FIX", a)
+                    if (repairActions.isNotEmpty()) {
+                        bootLine(9, total, "mulai ulang sekali", t0, "RETRY")
+                        result.successJson(JSONObject()
+                            .put("ok", false)
+                            .put("retry", true)
+                            .put("error", "coba mulai ulang sekali lagi setelah perbaikan")
+                            .put("actions", org.json.JSONArray(repairActions)))
+                        return
+                    }
+                }
+            }
+            if (ready) bootLine(9, total, "BOOT selesai — server opencode siap", t0, "OK")
             result.successJson(JSONObject()
                 .put("ok", ready)
                 .put("pid", pid)
@@ -1823,6 +2013,7 @@ class RuntimePlugin(private val context: Context) {
                 })
         } catch (t: Throwable) {
             Log.e(TAG, "startServer gagal", t)
+            bootLine(9, 9, "BOOT GAGAL", t0, "FAIL", t.message ?: t.javaClass.simpleName)
             lastDetail = "start gagal: ${t.message ?: t.javaClass.simpleName}"
             result.successJson(okError(t))
         }
@@ -2189,6 +2380,8 @@ class RuntimePlugin(private val context: Context) {
             pid = -1
             startedAtMs = 0L
             lastDetail = "server dihentikan oleh pengguna"
+            // B3: server berhenti → lepaskan foreground service + wake lock.
+            ServerForegroundService.stop(context)
             result.successJson(ok())
         } catch (t: Throwable) {
             result.successJson(okError(t))

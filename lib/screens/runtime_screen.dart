@@ -330,7 +330,23 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     _logAdd('Mulai server opencode.');
     ServerStatus? finalStatus;
     try {
-      final s = await _bridge.startServer();
+      // B4 auto-retry: native menandai balasan "retry" setelah auto-fix
+      // lingkungan (repair pra-start gagal menemukan masalah baru) —
+      // panggil startServer SEKALI lagi tanpa perlu sentuhan pengguna.
+      const retryMarker = 'mulai ulang';
+      var retried = false;
+      ServerStatus s;
+      while (true) {
+        try {
+          s = await _bridge.startServer();
+          break;
+        } on BridgeException catch (e) {
+          final wantRetry = e.message.contains(retryMarker) && !retried;
+          if (!wantRetry) rethrow;
+          retried = true;
+          _logAdd('Auto-fix selesai — mulai ulang server sekali lagi…');
+        }
+      }
       // Kontrak baru: balasan startServer membawa `ready` — bila native
       // sudah menyatakan siap (ready) tidak perlu polling. Bila belum,
       // POLL serverStatus sampai benar-benar running (maks 20 × 1 dtk)
@@ -844,13 +860,57 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
   }
 }
 
-class _LogCard extends StatelessWidget {
+class _LogCard extends StatefulWidget {
   const _LogCard({required this.log});
 
   final List<String> log;
 
   @override
+  State<_LogCard> createState() => _LogCardState();
+}
+
+class _LogCardState extends State<_LogCard> {
+  final _scroll = ScrollController();
+
+  @override
+  void didUpdateWidget(_LogCard old) {
+    super.didUpdateWidget(old);
+    // Auto-scroll ke baris terbaru (ala konsol boot) bila sudah di dasar.
+    if (_scroll.hasClients) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_scroll.hasClients) return;
+        _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  /// Warna baris log ala konsol: OK hijau, FAIL/Galat merah, FIX/RETRY
+  /// oranye, sisanya abu redup (default).
+  Color _lineColor(String line) {
+    if (line.contains('… OK') || line.contains('berjalan') ||
+        line.contains('selesai')) {
+      return const Color(0xFF69F0AE); // hijau A400
+    }
+    if (line.contains('FAIL') || line.contains('Galat') ||
+        line.contains('GAGAL') || line.contains('gagal')) {
+      return const Color(0xFFFF5252); // merah A200
+    }
+    if (line.contains('FIX') || line.contains('RETRY') ||
+        line.contains('auto-fix')) {
+      return const Color(0xFFFFAB40); // oranye A200
+    }
+    return ZPalette.darkMuted;
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final log = widget.log;
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
       elevation: 0,
@@ -903,13 +963,14 @@ class _LogCard extends StatelessWidget {
                       ),
                     )
                   : ListView.builder(
+                      controller: _scroll,
                       itemCount: log.length,
                       itemBuilder: (context, i) => Text(
                         log[i],
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontFamily: 'monospace',
                           fontSize: 11,
-                          color: ZPalette.darkMuted,
+                          color: _lineColor(log[i]),
                           height: 1.5,
                         ),
                       ),

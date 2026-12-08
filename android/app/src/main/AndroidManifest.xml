@@ -2,8 +2,15 @@
 
     <!-- Satu-satunya permission: INTERNET (unduh rootfs + HTTP loopback ke
          server opencode). Tanpa storage permission: semua berkas aplikasi
-         hidup di filesDir aplikasi (kontrak BRIDGE_CONTRACT.md). -->
+         hidup di filesDir aplikasi (kontrak BRIDGE_CONTRACT.md).
+         B3: FOREGROUND_SERVICE + WAKE_LOCK menjaga server opencode tetap
+         hidup saat layar mati / Doze; POST_NOTIFICATIONS (13+) untuk
+         notifikasi status background. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:name="${applicationName}"
@@ -30,6 +37,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- B3: foreground service menjaga proot+opencode hidup di background
+             (layar mati / Doze) + notifikasi status berjalan. -->
+        <service
+            android:name=".ServerForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- Flutter embedding v2. -->
         <meta-data

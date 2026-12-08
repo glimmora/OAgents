@@ -564,14 +564,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Unduh semua APK terkumpul
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: staged-apk-*
           path: dist
           merge-multiple: true
 
       - name: Unduh AAB (lite)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: staged-aab-lite
           path: dist
@@ -579,7 +579,7 @@ jobs:
 
       # ---- Arsip impor (3 arsip: 3-entri, 5-entri, 7-entri-isi) -----------
       - name: Unduh arsip impor (3 arsip, bundled)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-import-paket
           path: dist

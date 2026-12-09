@@ -45,6 +45,9 @@ RuntimeStage stageFromString(String? raw) {
   switch (raw?.toLowerCase()) {
     case 'downloading':
       return RuntimeStage.downloading;
+    // "importing" SENGAJA tidak dipetakan: dipakai fallback idle +
+    // rawStage supaya displayLabel memberi "Mengimpor paket" (lihat
+    // displayLabel) — bukan "Mengunduh rootfs" yang menyesatkan.
     case 'verifying':
       return RuntimeStage.verifying;
     case 'extracting':
@@ -310,8 +313,10 @@ class ProgressEvent {
 
   /// Label tampilan: label Indonesia untuk tahap yang dikenal, atau nama
   /// mentahnya bila tahap tidak termuat di enum (fallback idle).
+  /// S1: "importing" (impor paket offline) → "Mengimpor paket" supaya
+  /// baris log boot/log progres tidak bocor bahasa Inggris mentah.
   String get displayLabel => stage == RuntimeStage.idle && rawStage.isNotEmpty
-      ? rawStage
+      ? (rawStage == 'importing' ? 'Mengimpor paket' : rawStage)
       : stageLabel(stage);
 
   static int _clampPct(Object? v) {

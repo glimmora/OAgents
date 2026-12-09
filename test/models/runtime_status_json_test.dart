@@ -366,6 +366,20 @@ void main() {
       expect(e.displayLabel, 'patching');
       expect(e.downloadedText, '500 B');
     });
+
+    test('S1: stage "importing" → label Indonesia "Mengimpor paket"', () {
+      // v0.4.0: dulu rawStage "importing" bocor sebagai label Inggris di
+      // baris log progres; kini dipetakan ke "Mengimpor paket".
+      final e = ProgressEvent.fromJson(<String, dynamic>{
+        'stage': 'importing',
+        'pct': 89,
+        'detail': 'python3: 49,1 MB / 50,2 MB',
+        'downloaded': 49100000,
+        'total': 50200000,
+      });
+      expect(e.rawStage, 'importing');
+      expect(e.displayLabel, 'Mengimpor paket');
+    });
   });
 
   group('formatBytes — util top-level (dipakai UI juga)', () {

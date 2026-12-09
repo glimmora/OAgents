@@ -264,6 +264,7 @@ class RuntimePlugin(private val context: Context) {
         )
         var won: ProotVariant? = null
         var sigsysCount = 0 // J3: hitung varian yang mati oleh SIGSYS(159)
+        var sigsysSeen = false
         for ((i, v) in variants.withIndex()) {
             val r = runProotShell(proot, v)
             val label = "varian ${i + 1}/${variants.size} ${v.label()}"
@@ -273,7 +274,7 @@ class RuntimePlugin(private val context: Context) {
                 break
             }
             out.add("$label GAGAL exit=${r.exit} stderr='${r.err.take(160)}'")
-            if (r.exit == 159) sigsysCount++
+            if (r.exit == 159) { sigsysCount++; sigsysSeen = true }
             // J3: SIGSYS = kernel membunuh proot (seccomp/ptrace filter ROM).
             // Dua varian 159 berurutan → dua sisanya hampir pasti sama
             // (filter kernel tidak peduli flag proot) — berhenti lebih awal
@@ -284,6 +285,30 @@ class RuntimePlugin(private val context: Context) {
             }
         }
         if (won == null) {
+            // ---- S3: fallback TANPA PROOT — exec loader rootfs langsung ----
+            // proot mati (SIGSYS) → ptrace diblok kernel. Android tetap
+            // bisa exec ELF glibc lewat loader-nya SENDIRI (execve murni,
+            // tanpa ptrace) bila libc/lib di rootfs kompatibel kernel ini.
+            // Mode ini: /work & HOME memakai jalur ASLI (tanpa bind proot),
+            // proses tampak sebagai UID aplikasi (bukan root) → apt/dpkg
+            // ber-privilege TIDAK bisa jalan; opencode serve biasanya OK.
+            if (sigsysSeen) {
+                val direct = tryDirectRootfsExec()
+                if (direct != null) {
+                    directMode = true
+                    out.add("fallback TANPA PROOT: loader rootfs langsung OK ($direct) → mode terbatas dipakai")
+                    out.add("mode terbatas: paket apt tidak bisa dipasang (butuh root-simulasi proot); opencode serve + tool lain dijalankan langsung")
+                    // opencode --version lewat jalur langsung
+                    val r2 = runDirectCommand(listOf("/bin/opencode", "--version"), timeoutSec = 10)
+                    when {
+                        r2.ok -> out.add("opencode --version OK → ${r2.out.take(120)}")
+                        r2.exit == null -> out.add("opencode --version TIMEOUT (10 dtk)")
+                        else -> out.add("opencode --version GAGAL exit=${r2.exit} stderr='${r2.err.take(160)}'")
+                    }
+                    return out
+                }
+                out.add("fallback TANPA PROOT juga gagal (loader rootfs tidak bisa jalan) — bila di emulator, coba image Google API")
+            }
             out.add(
                 if (sigsysCount > 0) {
                     "KERNEL/ROM PERANGKAT INI MEMBLOKIR PROOT (SIGSYS/159) — bukan bug aplikasi dan bukan kesalahan instalasi. " +
@@ -311,16 +336,88 @@ class RuntimePlugin(private val context: Context) {
     /** Satu varian proot: fake-root "-0" + PROOT_NO_SECCOMP. */
     private data class ProotVariant(val fakeRoot: Boolean, val noSeccomp: Boolean) {
         fun label(): String =
-            (if (fakeRoot) "-0 fake-root" else "no-fake-root") +
-                (if (noSeccomp) " + PROOT_NO_SECCOMP" else " seccomp-aktif")
+            (if (fakeRoot) "mode root-simulasi (-0)" else "mode pengguna biasa") +
+                (if (noSeccomp) " + filter syscall dimatikan" else " + filter syscall aktif")
     }
 
     /** Varian pemenang diag — dipakai startServer/watcher/execInRootfs. */
     @Volatile private var prootVariant: ProotVariant =
         ProotVariant(fakeRoot = true, noSeccomp = true)
 
+    /**
+     * S3: MODE TANPA PROOT — aktif bila diag menemukan proot diblokir
+     * kernel (SIGSYS) TAPI loader glibc rootfs bisa di-exec langsung.
+     * startServer/watcher/execInRootfs memakai [directCommandPrefix]
+     * (execve murni, tanpa ptrace → tidak tersentuh blok kernel).
+     */
+    @Volatile private var directMode: Boolean = false
+
+    /** Prefix argv mode langsung: loader rootfs + opsi --library-path. */
+    private fun directCommandPrefix(): List<String> {
+        val rootfs = rootfsDir().absolutePath
+        val loader = File(rootfs, "lib/ld-linux-aarch64.so.1")
+        val libPath = listOf(
+            "$rootfs/lib/aarch64-linux-gnu",
+            "$rootfs/usr/lib/aarch64-linux-gnu",
+            "$rootfs/lib",
+            "$rootfs/usr/lib",
+        ).joinToString(":")
+        return listOf(loader.absolutePath, "--library-path", libPath)
+    }
+
+    /** Env standar mode langsung — jalur ASLI Android (tanpa bind proot). */
+    private fun directEnv(workDir: File?): Map<String, String> {
+        val env = mutableMapOf(
+            "HOME" to "${rootfsDir().absolutePath}/root",
+            "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "TERM" to "xterm-256color",
+        )
+        if (workDir != null) env["PWD"] = workDir.absolutePath
+        return env
+    }
+
     /** Hasil satu eksekusi proot (exit null = timeout). */
     private class ProotRun(val ok: Boolean, val exit: Int?, val out: String, val err: String)
+
+    /**
+     * S3: coba exec /bin/sh rootfs TANPA proot (loader langsung).
+     * Return pesan sukses ("echo direct-ok") bila glibc jalan di kernel
+     * ini; null bila gagal → tidak ada mode fallback.
+     */
+    private fun tryDirectRootfsExec(): String? {
+        val sh = File(rootfsDir(), "bin/sh")
+        if (!sh.isFile) return null
+        val r = runDirectCommand(listOf("/bin/sh", "-c", "echo direct-ok"), timeoutSec = 6)
+        return if (r.ok && r.out.contains("direct-ok")) "echo direct-ok via /bin/sh" else null
+    }
+
+    /** S3: exec biner rootfs lewat loader-nya langsung (tanpa proot). */
+    private fun runDirectCommand(command: List<String>, timeoutSec: Long = 6): ProotRun {
+        return try {
+            val argv = mutableListOf<String>()
+            argv.addAll(directCommandPrefix())
+            argv.addAll(command)
+            val pb = ProcessBuilder(argv).apply {
+                environment().apply {
+                    for ((k, v) in directEnv(null)) put(k, v)
+                }
+            }
+            val p = pb.start()
+            val out = StringBuilder()
+            val err = StringBuilder()
+            val done = p.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
+            if (!done) {
+                p.destroyForcibly()
+                ProotRun(false, null, "", "")
+            } else {
+                p.inputStream.bufferedReader().useLines { it.forEach { out.appendLine(it) } }
+                p.errorStream.bufferedReader().useLines { it.forEach { err.appendLine(it) } }
+                ProotRun(p.exitValue() == 0, p.exitValue(), out.toString(), err.toString())
+            }
+        } catch (e: Exception) {
+            ProotRun(false, -1, "", (e.message ?: e.javaClass.simpleName).take(160))
+        }
+    }
 
     /** Jalankan `proot /bin/sh -c 'echo proot-ok'` dengan satu varian. */
     private fun runProotShell(proot: File, v: ProotVariant): ProotRun =
@@ -833,13 +930,15 @@ class RuntimePlugin(private val context: Context) {
         //    (asset CI) dialirkan langsung tanpa GZIPInputStream.
         val rootfsIsGz = isGzipFile(rootfsTar)
         val formatLabel = if (rootfsIsGz) "tar.gz" else "tar plain"
-        emitProgress("extracting", 0, "mengekstrak rootfs $formatLabel (${formatBytes(rootfsTar.length())})")
+        emitProgress("extracting", 0, "mengekstrak rootfs $formatLabel (${formatBytes(rootfsTar.length())}) — tunggu…")
         extractTarAuto(rootfsTar, rootfs) { pct, extractedBytes ->
-            emitProgress(
-                "extracting", pct,
-                "ekstraksi rootfs: ${formatBytes(extractedBytes)} terekstrak",
-                extractedBytes, null, null,
-            )
+            if (pct > 0) { // S1: buang baris noise "0 B terekstrak"
+                emitProgress(
+                    "extracting", pct,
+                    "ekstraksi rootfs: ${formatBytes(extractedBytes)} terekstrak",
+                    extractedBytes, null, null,
+                )
+            }
         }
 
         // 4) Pasang biner opencode ke rootfs/bin/opencode.
@@ -1022,14 +1121,16 @@ class RuntimePlugin(private val context: Context) {
                                     val formatLabel = if (isGzForm) "tar.gz" else "tar plain"
                                     emitProgress(
                                         "extracting", 0,
-                                        "mengekstrak rootfs $formatLabel (${formatBytes(temp.length())})",
+                                        "mengekstrak rootfs $formatLabel (${formatBytes(temp.length())}) — tunggu…",
                                     )
                                     extractTarAuto(temp, rootfs) { pct, extractedBytes ->
-                                        emitProgress(
-                                            "extracting", pct,
-                                            "ekstraksi rootfs: ${formatBytes(extractedBytes)} terekstrak",
-                                            extractedBytes, null, null,
-                                        )
+                                        if (pct > 0) { // S1: buang noise "0 B"
+                                            emitProgress(
+                                                "extracting", pct,
+                                                "ekstraksi rootfs: ${formatBytes(extractedBytes)} terekstrak",
+                                                extractedBytes, null, null,
+                                            )
+                                        }
                                     }
                                     rootfsExtracted = true
                                     handled = true
@@ -1071,7 +1172,9 @@ class RuntimePlugin(private val context: Context) {
                             "python3.tar.gz" -> {
                                 val temp = File(cache, "python3-import.tar.gz")
                                 tempPython3 = temp
-                                copyEntryWithProgress(gz, size, temp, "python3.tar.gz", 70, 20, null)
+                                // S1: label entri = "python3" (bukan
+                                // "python3.tar.gz") supaya baris log singkat.
+                                copyEntryWithProgress(gz, size, temp, "python3", 70, 20, null)
                                 python3Temp = temp
                                 handled = true
                             }
@@ -1147,17 +1250,22 @@ class RuntimePlugin(private val context: Context) {
                     // prefix python/ sudah dilepas di CI → usr/local/bin/python3.
                     val pyTemp = python3Temp
                     if (pyTemp != null) {
+                        // S1: satu baris pembuka tanpa emit 0% — dulu
+                        // "ekstraksi python3: 0 B terekstrak" tercetak
+                        // sebagai baris noise tersendiri di log bootstrap.
                         emitProgress(
                             "extracting", 0,
-                            "mengekstrak python3 (${formatBytes(pyTemp.length())})",
+                            "mengekstrak python3 (${formatBytes(pyTemp.length())}) — tunggu…",
                         )
                         val usrLocal = File(rootfs, "usr/local")
                         extractTarAuto(pyTemp, usrLocal) { pct, extractedBytes ->
-                            emitProgress(
-                                "extracting", pct,
-                                "ekstraksi python3: ${formatBytes(extractedBytes)} terekstrak",
-                                extractedBytes, null, null,
-                            )
+                            if (pct > 0) { // S1: baris 0 B tidak ada gunanya
+                                emitProgress(
+                                    "extracting", pct,
+                                    "ekstraksi python3: ${formatBytes(extractedBytes)} terekstrak",
+                                    extractedBytes, null, null,
+                                )
+                            }
                         }
                         val python3 = File(usrLocal, "bin/python3")
                         if (!python3.setExecutable(true, false)) {
@@ -1249,7 +1357,7 @@ class RuntimePlugin(private val context: Context) {
         FileOutputStream(target).use { out ->
             val buf = ByteArray(BUFFER_SIZE)
             var done = 0L
-            var lastEmitted = -1L
+            var lastPct = -1 // S1: pct terakhir yang dipancarkan
             while (done < size) {
                 val toRead = minOf(buf.size.toLong(), size - done).toInt()
                 val n = input.read(buf, 0, toRead)
@@ -1259,8 +1367,13 @@ class RuntimePlugin(private val context: Context) {
                 out.write(buf, 0, n)
                 if (digest != null) digest.update(buf, 0, n)
                 done += n
-                if (done - lastEmitted >= PROGRESS_BYTE_STEP) {
-                    lastEmitted = done
+                // S1: panci hanya saat pct berubah — dulu tiap 64 KB sehingga
+                // entri 50 MB memancarkan ~800 event dan baris log
+                // "importing 89% — 49,1/50,2 MB" tercetak beruntun (byte
+                // maju, pct diam). Log kini per perubahan persen saja.
+                val pct = if (size > 0) (pctBase + (done * pctSpan / size)).toInt() else pctBase
+                if (pct != lastPct) {
+                    lastPct = pct
                     emitEntryProgress(label, done, size, pctBase, pctSpan)
                 }
             }
@@ -1960,6 +2073,11 @@ class RuntimePlugin(private val context: Context) {
 
             val total = 9 // jumlah tahap boot (B1)
 
+            // S3: mode langsung di-reset tiap boot — diag (tahap 6) yang
+            // memutus ulang (proot bisa jalan lagi setelah ROM/kernel
+            // berubah; jangan kunci perangkat di mode terbatas lama).
+            directMode = false
+
             // C4/K4: kunci start/stop — tanpa ini startServer yang sedang
             // berjalan bisa menyalakan server BARU setelah pengguna menekan
             // Hentikan (stop paralel), atau dua start bersamaan melahirkan
@@ -1968,11 +2086,13 @@ class RuntimePlugin(private val context: Context) {
             synchronized(startStopLock) {
 
             // ---- (1/9) pra-kondisi: libproot + rootfs + opencode --------
+            // S3: libproot hanya WAJIB untuk jalur proot; mode langsung
+            // (fallback SIGSYS) tidak memakainya — boot diizinkan tanpa.
             bootLine(1, total, "periksa libproot.so", t0,
-                if (prootBinary() != null) "OK" else "FAIL",
-                if (prootBinary() == null) "belum ada di nativeLibraryDir (build CI build-proot)" else null)
-            val proot = prootBinary()
-                ?: throw IllegalStateException("libproot.so belum ada di nativeLibraryDir (build CI build-proot)")
+                if (prootBinary() != null) "OK" else "INFO",
+                if (prootBinary() == null)
+                    "tidak ada di nativeLibraryDir — hanya dipakai jalur proot"
+                else null)
             val rootfs = rootfsDir()
             val opencode = opencodeBinary()
             val ocOk = opencode.exists() && opencode.canExecute()
@@ -2010,6 +2130,12 @@ class RuntimePlugin(private val context: Context) {
             if (!free) lastDetail = "port $port masih sibuk pra-start"
 
             // ---- (4/9) guard port penyusup (K8) -------------------------
+            // S2: dulu langkah ini tanpa bootLine → nomor lompat 3→5.
+            // Guard melempar bila ada penyusup (baris FAIL tampil lewat
+            // tangkapan galat boot); bila bersih tampilkan OK.
+            bootLine(4, total, "periksa pemakai port $port", t0,
+                if (isPortOpen(port)) "FAIL" else "OK",
+                if (isPortOpen(port)) "port dipakai proses lain — lihat galat di bawah" else null)
             guardPortOccupied(port)
 
             // ---- (5/9) siapkan HOME writable (K1a) ----------------------
@@ -2024,18 +2150,25 @@ class RuntimePlugin(private val context: Context) {
             val prootShOk = diag.any { it.contains("/bin/sh OK") }
             for (d in diag) bootLine(6, total, "diagnostik", t0, "INFO", d)
             if (!prootShOk) {
-                // SEMUA varian proot gagal — akar masalah pasti; tampilkan
-                // baris galat varian pertama (exit+stderr) ke pengguna.
-                // J3: bila ada SIGSYS(159), pesan utamanya adalah blok
-                // kernel/ROM — supaya pengguna tahu ini bukan bug instalasi.
-                val firstFail = diag.firstOrNull { it.contains("GAGAL") || it.contains("TIMEOUT") }
-                    ?: "tidak diketahui"
-                val sigsys = diag.any { it.contains("exit=159") }
-                throw IllegalStateException(
-                    if (sigsys) "proot diblokir kernel/ROM perangkat (SIGSYS/159): $firstFail" +
-                        " — coba perangkat lain / image Google API; kirim Log bootstrap"
-                    else "proot gagal menjalankan /bin/sh: $firstFail"
-                )
+                // S3: diag bisa saja memutus mode langsung (fallback tanpa
+                // proot) — baris "fallback TANPA PROOT … → mode terbatas
+                // dipakai" di atas; boot LANJUT di mode itu.
+                if (!directMode) {
+                    // SEMUA varian proot gagal dan fallback juga gagal —
+                    // akar masalah pasti; tampilkan baris galat varian
+                    // pertama (exit+stderr) ke pengguna.
+                    // J3: bila ada SIGSYS(159), pesan utamanya adalah blok
+                    // kernel/ROM — supaya pengguna tahu ini bukan bug instalasi.
+                    val firstFail = diag.firstOrNull { it.contains("GAGAL") || it.contains("TIMEOUT") }
+                        ?: "tidak diketahui"
+                    val sigsys = diag.any { it.contains("exit=159") }
+                    throw IllegalStateException(
+                        if (sigsys) "proot diblokir kernel/ROM perangkat (SIGSYS/159): $firstFail" +
+                            " — coba perangkat lain / image Google API; kirim Log bootstrap"
+                        else "proot gagal menjalankan /bin/sh: $firstFail"
+                    )
+                }
+                // directMode aktif → lanjut ke tahap 7 dengan jalur langsung.
             }
             // sh gagal pada varian pemenang tapi opencode jalan → lanjut
             // (non-fatal, catat saja).
@@ -2045,14 +2178,23 @@ class RuntimePlugin(private val context: Context) {
             val logFile = serverLogFile()
             val logStream = openServerLogForStart(logFile)
 
+            // S3: dua jalur spawn — (a) proot varian pemenang (normal),
+            // (b) mode langsung tanpa proot (kernel memblokir proot).
             // Varian pemenang diag menentukan "-0" fake-root + seccomp.
             // Default "-0": di dalam rootfs proses tampak sebagai root —
             // diperlukan agar `apt-get install` (syarat user: sandbox bisa
             // memasang paket apa pun untuk opencode) berjalan tanpa EPERM
             // di dpkg. Terbukti lokal: apt install gcc/git/python3/rust OK.
             val variant = prootVariant
-            val cmd = mutableListOf(
-                proot.absolutePath,
+            val cmd = if (directMode) {
+                mutableListOf<String>().apply {
+                    addAll(directCommandPrefix())
+                    addAll(listOf("/bin/opencode", "serve",
+                        "--port", port.toString(), "--hostname", LOOPBACK))
+                }
+            } else mutableListOf(
+                prootBinary()?.absolutePath
+                    ?: throw IllegalStateException("libproot.so belum ada (jalur proot)"),
             )
             if (variant.fakeRoot) cmd.add("-0")
             cmd.addAll(listOf(
@@ -2068,10 +2210,17 @@ class RuntimePlugin(private val context: Context) {
             val pb = ProcessBuilder(cmd).apply {
                 redirectErrorStream(false)
                 environment().apply {
-                    put("HOME", "/root")
-                    put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-                    put("TERM", "xterm-256color")
-                    if (variant.noSeccomp) put("PROOT_NO_SECCOMP", "1")
+                    if (directMode) {
+                        // S3: mode langsung — env jalur ASLI; /work tak
+                        // ter-bind → beri jalur aslinya supaya opencode
+                        // menemukan berkas kerja.
+                        for ((k, v) in directEnv(workDir)) put(k, v)
+                    } else {
+                        put("HOME", "/root")
+                        put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                        put("TERM", "xterm-256color")
+                        if (variant.noSeccomp) put("PROOT_NO_SECCOMP", "1")
+                    }
                 }
                 // Suntik env dari arg (kredensial dsb) ke dalam proses.
                 val keys = envJson.keys()
@@ -2092,7 +2241,9 @@ class RuntimePlugin(private val context: Context) {
             lastVersion = ""
             lastDetail = "menunggu server siap (pid $pid, port $port)"
             watcherStop.set(false)
-            bootLine(7, total, "spawn proot+opencode serve (pid $pid)", t0, "OK")
+            bootLine(7, total,
+                if (directMode) "spawn opencode serve LANGSUNG tanpa proot (pid $pid)" else "spawn proot+opencode serve (pid $pid)",
+                t0, "OK")
 
             // K1(c)/(e): salurkan stdout ke server.log + logcat — password
             // "server password XXXX" di-parse ke field (thread pembaca),
@@ -2435,8 +2586,17 @@ class RuntimePlugin(private val context: Context) {
                         // C1: pakai varian pemenang diag (fake-root/seccomp)
                         // — sama dengan startServer supaya restart tidak
                         // jatuh ke varian yang gagal di perangkat.
+                        // S3: directMode → jalur langsung (loader, tanpa
+                        // proot) — konsisten dengan startServer.
                         val variant = prootVariant
-                        val cmd = mutableListOf(
+                        val cmd = if (directMode) {
+                            mutableListOf<String>().apply {
+                                addAll(directCommandPrefix())
+                                addAll(listOf("/bin/opencode", "serve",
+                                    "--port", serverPort.toString(),
+                                    "--hostname", LOOPBACK))
+                            }
+                        } else mutableListOf(
                             prootBinary()?.absolutePath ?: return@Thread,
                         )
                         if (variant.fakeRoot) cmd.add("-0")
@@ -2449,10 +2609,14 @@ class RuntimePlugin(private val context: Context) {
                         ))
                         val pb = ProcessBuilder(cmd)
                         pb.environment().apply {
-                            put("HOME", "/root")
-                            put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-                            put("TERM", "xterm-256color")
-                            if (variant.noSeccomp) put("PROOT_NO_SECCOMP", "1")
+                            if (directMode) {
+                                for ((k, v) in directEnv(workDir)) put(k, v)
+                            } else {
+                                put("HOME", "/root")
+                                put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                                put("TERM", "xterm-256color")
+                                if (variant.noSeccomp) put("PROOT_NO_SECCOMP", "1")
+                            }
                             val keys = lastEnv.keys()
                             while (keys.hasNext()) {
                                 val k = keys.next()
@@ -2802,25 +2966,40 @@ class RuntimePlugin(private val context: Context) {
             if (cmd.isEmpty()) throw IllegalArgumentException("cmd kosong")
             val timeoutMs = args.optLong("timeoutMs", 60_000L)
 
-            val proot = prootBinary()
-                ?: throw IllegalStateException("libproot.so belum ada (build CI build-proot)")
-
-            // C1: varian pemenang diag — "-0" fake-root hanya bila varian
-            // itu yang hidup di perangkat (agar perintah ber-privilege
-            // seperti apt-get install tetap bisa jalan bila memungkinkan).
+            // S3: directMode → jalur langsung (loader rootfs, tanpa proot).
+            // Catatan: tanpa fake-root, perintah ber-privilege (apt-get
+            // install) TIDAK akan jalan — batas mode terbatas.
             val variant = prootVariant
-            val argv = mutableListOf(proot.absolutePath)
-            if (variant.fakeRoot) argv.add("-0")
-            argv.addAll(listOf(
-                "-R", rootfsDir().absolutePath,
-                "-b", "${context.filesDir.absolutePath}:/work",
-                "/bin/sh", "-c", cmd
-            ))
-            val pb = ProcessBuilder(argv).apply {
-                environment().apply {
-                    put("HOME", "/root")
-                    put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-                    if (variant.noSeccomp) put("PROOT_NO_SECCOMP", "1")
+            val argv: MutableList<String>
+            val pb: ProcessBuilder = if (directMode) {
+                argv = mutableListOf<String>().apply {
+                    addAll(directCommandPrefix())
+                    addAll(listOf("/bin/sh", "-c", cmd))
+                }
+                ProcessBuilder(argv).apply {
+                    environment().apply {
+                        for ((k, v) in directEnv(null)) put(k, v)
+                    }
+                }
+            } else {
+                val proot = prootBinary()
+                    ?: throw IllegalStateException("libproot.so belum ada (build CI build-proot)")
+                // C1: varian pemenang diag — "-0" fake-root hanya bila varian
+                // itu yang hidup di perangkat (agar perintah ber-privilege
+                // seperti apt-get install tetap bisa jalan bila memungkinkan).
+                argv = mutableListOf(proot.absolutePath)
+                if (variant.fakeRoot) argv.add("-0")
+                argv.addAll(listOf(
+                    "-R", rootfsDir().absolutePath,
+                    "-b", "${context.filesDir.absolutePath}:/work",
+                    "/bin/sh", "-c", cmd
+                ))
+                ProcessBuilder(argv).apply {
+                    environment().apply {
+                        put("HOME", "/root")
+                        put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                        if (variant.noSeccomp) put("PROOT_NO_SECCOMP", "1")
+                    }
                 }
             }
 

@@ -502,7 +502,17 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     try {
       final res = await _bridge.repairEnvironment();
       if (res.actions.isEmpty) {
-        _logAdd('Perbaiki selesai — lingkungan sehat, tidak ada tindakan.');
+        // S2: "lingkungan sehat" menyesatkan bila boot tadi gagal —
+        // repair memeriksa FILE/izin/proses, bukan blok kernel proot.
+        // Sebut galat boot terakhir supaya pengguna tidak berputar asa.
+        _logAdd(
+          _error == null
+              ? 'Perbaiki selesai — lingkungan sehat, tidak ada tindakan.'
+              : 'Perbaiki selesai — tidak ada tindakan. Lingkungan berkas '
+                  'sehat; galat tadi bukan masalah berkas. Bila galatnya '
+                  '"proot diblokir kernel/ROM (SIGSYS)", itu batasan '
+                  'perangkat — coba perangkat lain / image Google API.',
+        );
       } else {
         for (final action in res.actions) {
           _logAdd('Perbaiki: $action');

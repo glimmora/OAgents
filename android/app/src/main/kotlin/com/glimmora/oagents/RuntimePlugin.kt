@@ -193,7 +193,14 @@ class RuntimePlugin(private val context: Context) {
                 actions.add("buat ulang direktori root (HOME)")
             }
             // (c) biner krusial harus exec.
-            for (rel in listOf("bin/sh", OPENCODE_RELATIVE_PATH)) {
+            // FIX ponsel-pengguna (v0.4.2): daftar dulu hanya bin/sh +
+            // opencode — LOADER glibc tidak dicek padahal tanpa +x =
+            // fallback mode-langsung mati diam-diam ("Perbaiki selesai,
+            // tidak ada tindakan" padahal fatal). Kini semua kandidat
+            // loader arsitektur dipulihkan.
+            val execTargets = mutableListOf("bin/sh", OPENCODE_RELATIVE_PATH)
+            execTargets.addAll(DIRECT_LOADER_CANDIDATES)
+            for (rel in execTargets) {
                 val f = File(rootfs, rel)
                 if (f.isFile && !f.canExecute() && f.setExecutable(true, false)) {
                     actions.add("chmod +x $rel")
@@ -294,7 +301,29 @@ class RuntimePlugin(private val context: Context) {
             // E2E: pemicu TIDAK hanya SIGSYS — proot bisa gagal karena
             // sebab apa pun sementara loader tetap hidup (mis. libproot
             // korup saat unduhan parsial).
-            val direct = tryDirectRootfsExec()
+            // FIX ponsel-pengguna (v0.4.2): fallback BERTINGKAT — dulu
+            // hanya /bin/sh; bila dash rusak/beda-ABI, seluruh mode
+            // langsung dibuang padahal loader+opencode sehat. Kini:
+            // tahap 1 = loader+/bin/sh; tahap 2 = loader+opencode
+            // --version; tahap 3 = loader --list (diagnosa). Stderr
+            // selalu dicetak agar akar terlihat di Log bootstrap.
+            val directSh = runDirectCommand(listOf(realPathOf("/bin/sh"), "-c", "echo direct-ok"), timeoutSec = 6)
+            val direct = when {
+                directSh.ok && directSh.out.contains("direct-ok") -> "echo direct-ok via /bin/sh"
+                else -> {
+                    // tahap 2: mungkin hanya dash yang bermasalah.
+                    val rV = runDirectCommand(listOf(realPathOf("/bin/opencode"), "--version"), timeoutSec = 12)
+                    if (rV.ok && rV.out.isNotBlank()) {
+                        out.add("INFO: /bin/sh rootfs gagal (exit=${directSh.exit} stderr='${directSh.err.take(120)}') tapi opencode jalan — mode-langsung dipakai tanpa sh")
+                        "opencode --version OK → ${rV.out.take(60)}"
+                    } else {
+                        // tahap 3: diagnosa exec loader murni + stderr.
+                        val rL = runDirectCommand(listOf("--list"), timeoutSec = 6)
+                        out.add("INFO: exec loader langsung: exit=${directSh.exit}/${rV.exit} shErr='${directSh.err.take(100)}' ocErr='${rV.err.take(100)}' loaderErr='${rL.err.take(100)}'")
+                        null
+                    }
+                }
+            }
             if (direct != null) {
                 directMode = true
                 out.add("fallback TANPA PROOT: loader rootfs langsung OK ($direct) → mode terbatas dipakai")
@@ -416,6 +445,8 @@ class RuntimePlugin(private val context: Context) {
      * S3: coba exec /bin/sh rootfs TANPA proot (loader langsung).
      * Return pesan sukses ("echo direct-ok") bila glibc jalan di kernel
      * ini; null bila gagal → tidak ada mode fallback.
+     * V0.4.2: logika tahap 1/2/3 dipindah ke call-site diagRunFallback
+     * (stderr kini tercetak); fungsi ini tetap dipakai S10 harness.
      */
     private fun tryDirectRootfsExec(): String? {
         val sh = File(rootfsDir(), "bin/sh")
@@ -438,13 +469,23 @@ class RuntimePlugin(private val context: Context) {
             val p = pb.start()
             val out = StringBuilder()
             val err = StringBuilder()
+            // FIX ponsel-pengguna (v0.4.2): baca stream di thread drain
+            // PARALEL sebelum waitFor — dulu waitFor-menutup-pipe menyebabkan
+            // deadlock bila proses menulis banyak (stderr>64KB) → timeout
+            // tanpa pesan → fallback kelihatan "gagal tanpa alasan".
+            val tOut = kotlin.concurrent.thread(name = "direct-stdout") {
+                p.inputStream.bufferedReader().useLines { it.forEach { out.appendLine(it) } }
+            }
+            val tErr = kotlin.concurrent.thread(name = "direct-stderr") {
+                p.errorStream.bufferedReader().useLines { it.forEach { err.appendLine(it) } }
+            }
             val done = p.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
             if (!done) {
                 p.destroyForcibly()
-                ProotRun(false, null, "", "")
+                tOut.join(500); tErr.join(500)
+                ProotRun(false, null, "", "TIMEOUT ${timeoutSec} dtk (stderr='${err.toString().take(120)}')")
             } else {
-                p.inputStream.bufferedReader().useLines { it.forEach { out.appendLine(it) } }
-                p.errorStream.bufferedReader().useLines { it.forEach { err.appendLine(it) } }
+                tOut.join(2000); tErr.join(2000)
                 ProotRun(p.exitValue() == 0, p.exitValue(), out.toString(), err.toString())
             }
         } catch (e: Exception) {
@@ -483,13 +524,26 @@ class RuntimePlugin(private val context: Context) {
                 }
             }
             val p = pb.start()
+            // FIX ponsel-pengguna (v0.4.2): drain stream paralel — hindari
+            // deadlock waitFor bila proot menulis stderr besar (dulu
+            // stderr kosong di log ponsel karena ini + SIGSYS).
+            val outSb = StringBuilder()
+            val errSb = StringBuilder()
+            val tOut = kotlin.concurrent.thread(name = "proot-stdout") {
+                p.inputStream.bufferedReader().useLines { it.forEach { outSb.appendLine(it) } }
+            }
+            val tErr = kotlin.concurrent.thread(name = "proot-stderr") {
+                p.errorStream.bufferedReader().useLines { it.forEach { errSb.appendLine(it) } }
+            }
             val done = p.waitFor(timeoutSec, TimeUnit.SECONDS)
             if (!done) {
                 p.destroyForcibly()
-                return ProotRun(false, null, "", "TIMEOUT ${timeoutSec} dtk")
+                tOut.join(500); tErr.join(500)
+                return ProotRun(false, null, "", "TIMEOUT ${timeoutSec} dtk (stderr='${errSb.toString().take(120)}')")
             }
-            val outText = p.inputStream.bufferedReader().readText().trim()
-            val errText = p.errorStream.bufferedReader().readText().trim()
+            tOut.join(2000); tErr.join(2000)
+            val outText = outSb.toString().trim()
+            val errText = errSb.toString().trim()
             val code = p.exitValue()
             ProotRun(code == 0, code, outText, errText)
         } catch (t: Throwable) {

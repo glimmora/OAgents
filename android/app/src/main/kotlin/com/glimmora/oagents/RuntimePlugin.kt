@@ -264,7 +264,6 @@ class RuntimePlugin(private val context: Context) {
         )
         var won: ProotVariant? = null
         var sigsysCount = 0 // J3: hitung varian yang mati oleh SIGSYS(159)
-        var sigsysSeen = false
         for ((i, v) in variants.withIndex()) {
             val r = runProotShell(proot, v)
             val label = "varian ${i + 1}/${variants.size} ${v.label()}"
@@ -274,7 +273,7 @@ class RuntimePlugin(private val context: Context) {
                 break
             }
             out.add("$label GAGAL exit=${r.exit} stderr='${r.err.take(160)}'")
-            if (r.exit == 159) { sigsysCount++; sigsysSeen = true }
+            if (r.exit == 159) sigsysCount++
             // J3: SIGSYS = kernel membunuh proot (seccomp/ptrace filter ROM).
             // Dua varian 159 berurutan → dua sisanya hampir pasti sama
             // (filter kernel tidak peduli flag proot) — berhenti lebih awal
@@ -286,29 +285,31 @@ class RuntimePlugin(private val context: Context) {
         }
         if (won == null) {
             // ---- S3: fallback TANPA PROOT — exec loader rootfs langsung ----
-            // proot mati (SIGSYS) → ptrace diblok kernel. Android tetap
-            // bisa exec ELF glibc lewat loader-nya SENDIRI (execve murni,
-            // tanpa ptrace) bila libc/lib di rootfs kompatibel kernel ini.
-            // Mode ini: /work & HOME memakai jalur ASLI (tanpa bind proot),
-            // proses tampak sebagai UID aplikasi (bukan root) → apt/dpkg
-            // ber-privilege TIDAK bisa jalan; opencode serve biasanya OK.
-            if (sigsysSeen) {
-                val direct = tryDirectRootfsExec()
-                if (direct != null) {
-                    directMode = true
-                    out.add("fallback TANPA PROOT: loader rootfs langsung OK ($direct) → mode terbatas dipakai")
-                    out.add("mode terbatas: paket apt tidak bisa dipasang (butuh root-simulasi proot); opencode serve + tool lain dijalankan langsung")
-                    // opencode --version lewat jalur langsung
-                    val r2 = runDirectCommand(listOf("/bin/opencode", "--version"), timeoutSec = 10)
-                    when {
-                        r2.ok -> out.add("opencode --version OK → ${r2.out.take(120)}")
-                        r2.exit == null -> out.add("opencode --version TIMEOUT (10 dtk)")
-                        else -> out.add("opencode --version GAGAL exit=${r2.exit} stderr='${r2.err.take(160)}'")
-                    }
-                    return out
+            // proot mati (SIGSYS ATAU sebab lain: biner korup, arsitektur
+            // beda) → coba loader. execve murni tanpa ptrace — tidak
+            // tersentuh blok kernel. Mode ini: /work & HOME memakai jalur
+            // ASLI (tanpa bind proot), proses tampak sebagai UID aplikasi
+            // (bukan root) → apt/dpkg ber-privilege TIDAK bisa jalan;
+            // opencode serve biasanya OK.
+            // E2E: pemicu TIDAK hanya SIGSYS — proot bisa gagal karena
+            // sebab apa pun sementara loader tetap hidup (mis. libproot
+            // korup saat unduhan parsial).
+            val direct = tryDirectRootfsExec()
+            if (direct != null) {
+                directMode = true
+                out.add("fallback TANPA PROOT: loader rootfs langsung OK ($direct) → mode terbatas dipakai")
+                out.add("mode terbatas: paket apt tidak bisa dipasang (butuh root-simulasi proot); opencode serve + tool lain dijalankan langsung")
+                // opencode --version lewat jalur langsung (jalur ASLI
+                // absolut — tanpa proot tidak ada translasi "/bin/…")
+                val r2 = runDirectCommand(listOf(realPathOf("/bin/opencode"), "--version"), timeoutSec = 10)
+                when {
+                    r2.ok -> out.add("opencode --version OK → ${r2.out.take(120)}")
+                    r2.exit == null -> out.add("opencode --version TIMEOUT (10 dtk)")
+                    else -> out.add("opencode --version GAGAL exit=${r2.exit} stderr='${r2.err.take(160)}'")
                 }
-                out.add("fallback TANPA PROOT juga gagal (loader rootfs tidak bisa jalan) — bila di emulator, coba image Google API")
+                return out
             }
+            out.add("fallback TANPA PROOT juga gagal (loader rootfs tidak bisa jalan) — bila di emulator, coba image Google API")
             out.add(
                 if (sigsysCount > 0) {
                     "KERNEL/ROM PERANGKAT INI MEMBLOKIR PROOT (SIGSYS/159) — bukan bug aplikasi dan bukan kesalahan instalasi. " +
@@ -352,18 +353,50 @@ class RuntimePlugin(private val context: Context) {
      */
     @Volatile private var directMode: Boolean = false
 
-    /** Prefix argv mode langsung: loader rootfs + opsi --library-path. */
+    /** Prefix argv mode langsung: loader rootfs + opsi --library-path.
+     * Loader di-AUTO-DETECT (E2E uji nyata): hardcode aarch64 gagal bila
+     * rootfs triplex lain (x86_64 di emulator, 32-bit di perangkat lama). */
     private fun directCommandPrefix(): List<String> {
         val rootfs = rootfsDir().absolutePath
-        val loader = File(rootfs, "lib/ld-linux-aarch64.so.1")
-        val libPath = listOf(
-            "$rootfs/lib/aarch64-linux-gnu",
-            "$rootfs/usr/lib/aarch64-linux-gnu",
-            "$rootfs/lib",
-            "$rootfs/usr/lib",
-        ).joinToString(":")
+        val loader = DIRECT_LOADER_CANDIDATES
+            .map { File(rootfs, it) }
+            .firstOrNull { it.isFile }
+            ?: File(rootfs, DIRECT_LOADER_CANDIDATES[0]) // pesan galat jelas nanti bila tak ada
+        val libPath = DIRECT_LIBDIRS
+            .map { "$rootfs/$it" }
+            .filter { File(it).isDirectory }
+            .joinToString(":")
         return listOf(loader.absolutePath, "--library-path", libPath)
     }
+
+    /**
+     * E2E (v0.4.1): TANPA proot TIDAK ada translasi jalur — argv
+     * "/bin/opencode" mengacu jalur HOST (gagal!). Biner rootfs harus
+     * dipanggil dengan jalur ASLI absolut. Helper ini mengganti nama
+     * in-rootfs ("/bin/x") → jalur asli rootfs.
+     */
+    private fun realPathOf(inRootfsPath: String): String =
+        if (inRootfsPath.startsWith("/")) {
+            File(rootfsDir(), inRootfsPath.trimStart('/')).absolutePath
+        } else inRootfsPath
+
+    /** Kandidat loader glibc (urutan prioritas; yang ada dipakai). */
+    private val DIRECT_LOADER_CANDIDATES = listOf(
+        "lib/ld-linux-aarch64.so.1",   // arm64 (rootfs rilis standar)
+        "lib/ld-linux-x86-64.so.2",    // x86_64 (emulator / uji)
+        "lib/ld-linux.so.2",          // armhf 32-bit / i386
+        "lib/ld-linux-arm.so.1",       // armel lama
+        "lib/ld-linux-riscv64-lp64d.so.1", // riscv eksperimen
+    )
+
+    /** Direktori lib umum distro untuk --library-path. */
+    private val DIRECT_LIBDIRS = listOf(
+        "lib/aarch64-linux-gnu", "usr/lib/aarch64-linux-gnu",
+        "lib/x86_64-linux-gnu", "usr/lib/x86_64-linux-gnu",
+        "lib/arm-linux-gnueabihf", "usr/lib/arm-linux-gnueabihf",
+        "lib/arm-linux-gnueabi", "usr/lib/arm-linux-gnueabi",
+        "lib", "usr/lib",
+    )
 
     /** Env standar mode langsung — jalur ASLI Android (tanpa bind proot). */
     private fun directEnv(workDir: File?): Map<String, String> {
@@ -387,7 +420,7 @@ class RuntimePlugin(private val context: Context) {
     private fun tryDirectRootfsExec(): String? {
         val sh = File(rootfsDir(), "bin/sh")
         if (!sh.isFile) return null
-        val r = runDirectCommand(listOf("/bin/sh", "-c", "echo direct-ok"), timeoutSec = 6)
+        val r = runDirectCommand(listOf(realPathOf("/bin/sh"), "-c", "echo direct-ok"), timeoutSec = 6)
         return if (r.ok && r.out.contains("direct-ok")) "echo direct-ok via /bin/sh" else null
     }
 
@@ -2189,22 +2222,27 @@ class RuntimePlugin(private val context: Context) {
             val cmd = if (directMode) {
                 mutableListOf<String>().apply {
                     addAll(directCommandPrefix())
-                    addAll(listOf("/bin/opencode", "serve",
+                    // E2E: jalur ASLI (tanpa proot tak ada translasi jalur).
+                    addAll(listOf(realPathOf("/bin/opencode"), "serve",
                         "--port", port.toString(), "--hostname", LOOPBACK))
                 }
             } else mutableListOf(
                 prootBinary()?.absolutePath
                     ?: throw IllegalStateException("libproot.so belum ada (jalur proot)"),
             )
-            if (variant.fakeRoot) cmd.add("-0")
-            cmd.addAll(listOf(
-                "-R", rootfs.absolutePath,
-                "-b", "${workDir.absolutePath}:/work",
-                "/bin/opencode",
-                "serve",
-                "--port", port.toString(),
-                "--hostname", LOOPBACK
-            ))
+            if (!directMode) {
+                // Flag proot HANYA untuk jalur proot — E2E: di mode langsung
+                // flag -R/-b bocor ke opencode → "Unrecognized flag" fatal.
+                if (variant.fakeRoot) cmd.add("-0")
+                cmd.addAll(listOf(
+                    "-R", rootfs.absolutePath,
+                    "-b", "${workDir.absolutePath}:/work",
+                    "/bin/opencode",
+                    "serve",
+                    "--port", port.toString(),
+                    "--hostname", LOOPBACK
+                ))
+            }
             Log.i(TAG, "startServer: ${cmd.joinToString(" ")}")
 
             val pb = ProcessBuilder(cmd).apply {
@@ -2592,21 +2630,26 @@ class RuntimePlugin(private val context: Context) {
                         val cmd = if (directMode) {
                             mutableListOf<String>().apply {
                                 addAll(directCommandPrefix())
-                                addAll(listOf("/bin/opencode", "serve",
+                                // E2E: jalur ASLI (tanpa proot tak ada translasi).
+                                addAll(listOf(realPathOf("/bin/opencode"), "serve",
                                     "--port", serverPort.toString(),
                                     "--hostname", LOOPBACK))
                             }
                         } else mutableListOf(
                             prootBinary()?.absolutePath ?: return@Thread,
                         )
-                        if (variant.fakeRoot) cmd.add("-0")
-                        cmd.addAll(listOf(
-                            "-R", rootfsDir().absolutePath,
-                            "-b", "${workDir.absolutePath}:/work",
-                            "/bin/opencode", "serve",
-                            "--port", serverPort.toString(),
-                            "--hostname", LOOPBACK
-                        ))
+                        if (!directMode) {
+                            // E2E: flag proot hanya jalur proot (bocor
+                            // otherwise → "Unrecognized flag" fatal).
+                            if (variant.fakeRoot) cmd.add("-0")
+                            cmd.addAll(listOf(
+                                "-R", rootfsDir().absolutePath,
+                                "-b", "${workDir.absolutePath}:/work",
+                                "/bin/opencode", "serve",
+                                "--port", serverPort.toString(),
+                                "--hostname", LOOPBACK
+                            ))
+                        }
                         val pb = ProcessBuilder(cmd)
                         pb.environment().apply {
                             if (directMode) {
@@ -2974,7 +3017,8 @@ class RuntimePlugin(private val context: Context) {
             val pb: ProcessBuilder = if (directMode) {
                 argv = mutableListOf<String>().apply {
                     addAll(directCommandPrefix())
-                    addAll(listOf("/bin/sh", "-c", cmd))
+                    // E2E: jalur ASLI (tanpa proot tak ada translasi jalur).
+                    addAll(listOf(realPathOf("/bin/sh"), "-c", cmd))
                 }
                 ProcessBuilder(argv).apply {
                     environment().apply {

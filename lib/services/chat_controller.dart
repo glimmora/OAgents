@@ -358,10 +358,20 @@ class ChatController extends ChangeNotifier {
 
   /// Event SSE → pembaruan pesan aktif / panggilan tool / permintaan izin.
   void _onLogEvent(Map<String, dynamic> event) {
-    final name = (event['event'] ?? '').toString();
+    var name = (event['event'] ?? '').toString();
     final json = event['json'];
-    final payload =
+    var payload =
         json is Map<String, dynamic> ? json : const <String, dynamic>{};
+    // C8: opencode ASLI (openapi.json) membungkus payload dalam envelope
+    // SessionLogItem {type, data:{…}} di `data:` SSE — pakai data.data bila
+    // ada supaya field (delta, assistantMessageID, dst.) terbaca.
+    final inner = payload['data'];
+    if (inner is Map<String, dynamic>) payload = inner;
+    // Nama event asli juga dienvelope di `type` — pakai bila `event:` kosong.
+    final envelopeType = payload['type'];
+    if (name.isEmpty && envelopeType is String && envelopeType.isNotEmpty) {
+      name = envelopeType;
+    }
 
     if (name.startsWith('session.execution')) {
       _handleExecutionEvent(name, payload);
@@ -392,14 +402,25 @@ class ChatController extends ChangeNotifier {
   }
 
   void _handleExecutionEvent(String name, Map<String, dynamic> payload) {
-    final part = name.split('.').last; // started/ended/idle…
+    final part = name.split('.').last;
+    // C8: nama event opencode ASLI: started / succeeded / failed /
+    // interrupted (openapi.json) — varian lama tetap diterima untuk
+    // kompatibilitas fake lama.
     switch (part) {
       case 'started':
         _addStatus('Eksekusi dimulai…', icon: 'run', pending: true);
         break;
-      case 'ended' || 'completed' || 'idle' || 'finished':
+      case 'succeeded' || 'ended' || 'completed' || 'idle' || 'finished':
         _markPendingDone();
         _bootstrapLogAdd('Eksekusi selesai.');
+        break;
+      case 'failed':
+        _markPendingDone();
+        _addStatus('Eksekusi gagal.', icon: 'err', error: true);
+        break;
+      case 'interrupted':
+        _markPendingDone();
+        _addStatus('Eksekusi terputus.', icon: 'warn');
         break;
       default:
         _bootstrapLogAdd('[$name] ${_detailOf(payload)}');

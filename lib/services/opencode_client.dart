@@ -46,10 +46,14 @@ class OpencodeClient {
     if (res is ApiErr) {
       return ApiErr(res.message, code: res.code, fallback: '');
     }
-    final value = res is ApiOk ? res.value : null;
+    var value = res is ApiOk ? res.value : null;
     if (value is! Map) {
       return const ApiErr('Bentuk respons sesi tidak sesuai.', fallback: '');
     }
+    // C8: opencode ASLI membungkus payload dalam envelope {data:{…}}
+    // (openapi.json) — buka bila ada; format lama polos tetap diterima.
+    final inner = value['data'];
+    if (inner is Map) value = inner;
     final id = (value['sessionID'] ?? value['id'] ?? value['session_id'] ?? '')
         .toString();
     if (id.isEmpty) {

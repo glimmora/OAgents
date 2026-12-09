@@ -172,7 +172,14 @@ class ServerStatus {
   factory ServerStatus.fromJson(Map<String, dynamic> json) {
     // `serverStatus` mengirim `running`; `startServer` (kontrak bridge)
     // mengirim `ok` — keduanya berarti server hidup.
-    final running = json['running'] == true || json['ok'] == true;
+    // C4/D3: bila key `healthy` dikirim, proses hidup TAPI healthcheck
+    // /api/info gagal tidak dianggap running penuh (dulu kartu bilang
+    // "siap menerima permintaan" padahal /api/info 401/5xx — prompt
+    // dikirim lalu gagal membingungkan).
+    final runningRaw = json['running'] == true || json['ok'] == true;
+    final running = json.containsKey('healthy')
+        ? (runningRaw && json['healthy'] == true)
+        : runningRaw;
     return ServerStatus(
       running: running,
       pid: _asInt(json['pid']),

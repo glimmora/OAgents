@@ -280,6 +280,11 @@ void main() {
     expect(find.textContaining('Terpasang — opencode 2.4.1'), findsOneWidget);
     await tester.tap(find.text('Pasang Lingkungan'));
     await tester.pump();
+    // C3 (v0.3.7): lingkungan sudah terpasang → dialog Timpa muncul;
+    // tekan Timpa supaya instalasi sungguhan (fake) berjalan.
+    expect(find.text('Timpa lingkungan?'), findsOneWidget);
+    await tester.tap(find.text('Timpa'));
+    await tester.pump();
     bridge.emit(const ProgressEvent(
       stage: RuntimeStage.downloading,
       rawStage: 'downloading',

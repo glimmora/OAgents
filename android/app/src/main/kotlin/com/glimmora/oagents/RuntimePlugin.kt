@@ -117,14 +117,34 @@ class RuntimePlugin(private val context: Context) {
     private val watcherStop = AtomicBoolean(false)
     @Volatile private var restartCount = 0
     private val generation = AtomicLong(0)
-    private var progressSink: EventChannel.EventSink? = null
+    // C4/K2: @Volatile — progressSink ditulis di main thread (onListen),
+    // dibaca dari thread executor/watcher.
+    @Volatile private var progressSink: EventChannel.EventSink? = null
+    // C4/K2: pemancar event ke main thread (Handler main looper).
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     // K1: regex password stdout server + lock tulis server.log.
     private val serverPasswordRegex = Regex("server password (\\S+)")
     private val serverLogLock = Any()
+    // C4/K4: kunci global start/stop server (serialisasi startServer,
+    // stopServer, stopInternal + restart watcher).
+    private val startStopLock = Any()
+    // C4/K9: pid proot yang di-spawn execInRootfs — dilindungi dari
+    // killOrphanProot (apt-get install yang sedang jalan tidak dibunuh).
+    private val execPids: MutableSet<Int> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     // --- Registrasi --------------------------------------------------------
-    fun register(engine: FlutterEngine) {
-        MethodChannel(engine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
+    /** C4/K3: jalan blok di executor runtime (dipakai HttpProxyPlugin). */
+    fun executeOnExecutor(block: () -> Unit) {
+        executor.execute {
+            try {
+                block()
+            } catch (t: Throwable) {
+                Log.e(TAG, "executor block gagal: ${t.message}", t)
+            }
+        }
+    }
+
+    fun register(engine: FlutterEngine) {        MethodChannel(engine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
             .setMethodCallHandler(::handleMethodCall)
         EventChannel(engine.dartExecutor.binaryMessenger, PROGRESS_CHANNEL)
             .setStreamHandler(object : EventChannel.StreamHandler {
@@ -209,10 +229,17 @@ class RuntimePlugin(private val context: Context) {
     }
 
     /**
-     * B2: diag bisect — uji komponen proot satu per satu SEBELUM serve:
-     *   1. proot bisa spawn shell di rootfs (`/bin/sh -c 'echo ok'`)
-     *   2. opencode --version jalan (biner + libc OK)
-     * Return daftar baris hasil; baris pertama yang gagal = akar masalah.
+     * B2/C1: diag bisect + MATRIKS VARIAN PROOT.
+     * Laporan pengguna: "proot gagal menjalankan /bin/sh exit=159
+     * stderr='...'" — exit 159 = 128+31 (SIGSYS): seccomp filter proot
+     * menolak syscall unknown di kernel/emulator perangkat itu. Solusi:
+     * coba beberapa varian flag/env; varian pertama yang membuat
+     * `proot /bin/sh -c 'echo proot-ok'` BERHASIL disimpan di
+     * [prootVariant] dan dipakai startServer/watcher/execInRootfs.
+     * Varian (urut): (1) default -0 + NO_SECCOMP; (2) tanpa -0;
+     * (3) seccomp aktif + -0; (4) seccomp aktif tanpa -0.
+     * Setiap kegagalan dicatat lengkap (exit+stderr) — semua baris
+     * tampil di boot log pengguna.
      */
     private fun diagSteps(): List<String> {
         val out = mutableListOf<String>()
@@ -221,55 +248,98 @@ class RuntimePlugin(private val context: Context) {
             out.add("libproot.so tidak ditemukan di nativeLibraryDir")
             return out
         }
-        // 1. shell test: `proot -0 -R rootfs /bin/sh -c "echo proot-ok"`
-        try {
-            val pb = ProcessBuilder(
-                proot.absolutePath, "-0", "-R", rootfsDir().absolutePath,
-                "/bin/sh", "-c", "echo proot-ok"
-            ).apply { environment().put("PROOT_NO_SECCOMP", "1") }
-            val p = pb.start()
-            val done = p.waitFor(8, TimeUnit.SECONDS)
-            val text = p.inputStream.bufferedReader().readText().trim()
-            if (!done) {
-                p.destroyForcibly()
-                out.add("proot shell TIMEOUT (8 dtk) — proot tidak bisa spawn /bin/sh")
-            } else if (text.contains("proot-ok")) {
-                out.add("proot + /bin/sh OK (echo proot-ok)")
-            } else {
-                val err = p.errorStream.bufferedReader().readText().trim().take(200)
-                out.add("proot shell GAGAL exit=${p.exitValue()} stderr='$err'")
+        // ---- matriks varian: cari varian yang menghidupkan /bin/sh ----
+        val variants = listOf(
+            ProotVariant(fakeRoot = true, noSeccomp = true),
+            ProotVariant(fakeRoot = false, noSeccomp = true),
+            ProotVariant(fakeRoot = true, noSeccomp = false),
+            ProotVariant(fakeRoot = false, noSeccomp = false),
+        )
+        var won: ProotVariant? = null
+        for ((i, v) in variants.withIndex()) {
+            val r = runProotShell(proot, v)
+            val label = "varian ${i + 1}/${variants.size} ${v.label()}"
+            if (r.ok) {
+                out.add("$label: /bin/sh OK (echo proot-ok) → DIPAKAI")
+                won = v
+                break
             }
-        } catch (t: Throwable) {
-            out.add("proot shell melempar: ${t.message}")
+            out.add("$label GAGAL exit=${r.exit} stderr='${r.err.take(160)}'")
         }
-        // 2. opencode --version.
-        try {
-            val pb = ProcessBuilder(
-                proot.absolutePath, "-0", "-R", rootfsDir().absolutePath,
-                "/bin/opencode", "--version"
-            ).apply {
+        if (won == null) {
+            out.add("SEMUA varian proot gagal menjalankan /bin/sh — perangkat/kernel ini tidak kompatibel dengan proot (kirim Log bootstrap)")
+            return out
+        }
+        prootVariant = won
+        // ---- opencode --version pakai varian pemenang ----
+        val r2 = runProotCommand(proot, won, listOf("/bin/opencode", "--version"),
+            extraEnv = mapOf("HOME" to "/root", "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+            timeoutSec = 10)
+        when {
+            r2.ok -> out.add("opencode --version OK → ${r2.out.take(120)}")
+            r2.exit == null -> out.add("opencode --version TIMEOUT (10 dtk)")
+            else -> out.add("opencode --version GAGAL exit=${r2.exit} stderr='${r2.err.take(160)}'")
+        }
+        return out
+    }
+
+    /** Satu varian proot: fake-root "-0" + PROOT_NO_SECCOMP. */
+    private data class ProotVariant(val fakeRoot: Boolean, val noSeccomp: Boolean) {
+        fun label(): String =
+            (if (fakeRoot) "-0 fake-root" else "no-fake-root") +
+                (if (noSeccomp) " + PROOT_NO_SECCOMP" else " seccomp-aktif")
+    }
+
+    /** Varian pemenang diag — dipakai startServer/watcher/execInRootfs. */
+    @Volatile private var prootVariant: ProotVariant =
+        ProotVariant(fakeRoot = true, noSeccomp = true)
+
+    /** Hasil satu eksekusi proot (exit null = timeout). */
+    private class ProotRun(val ok: Boolean, val exit: Int?, val out: String, val err: String)
+
+    /** Jalankan `proot /bin/sh -c 'echo proot-ok'` dengan satu varian. */
+    private fun runProotShell(proot: File, v: ProotVariant): ProotRun =
+        runProotCommand(proot, v, listOf("/bin/sh", "-c", "echo proot-ok"))
+
+    /**
+     * Jalankan proot dengan varian + perintah; PATH/HOME standar di-set.
+     * Timeout default 6 dtk: proot sehat <1 dtk; 4 varian + version →
+     * diag maksimal ~30 dtk (C4/K7 — dulu 20 dtk/eksekusi = 100 dtk
+     * menahan balasan startServer).
+     */
+    private fun runProotCommand(
+        proot: File, v: ProotVariant, command: List<String>,
+        extraEnv: Map<String, String> = emptyMap(),
+        timeoutSec: Long = 6,
+    ): ProotRun {
+        return try {
+            val cmd = mutableListOf(proot.absolutePath)
+            if (v.fakeRoot) cmd.add("-0")
+            cmd.add("-R")
+            cmd.add(rootfsDir().absolutePath)
+            cmd.addAll(command)
+            val pb = ProcessBuilder(cmd).apply {
                 environment().apply {
                     put("HOME", "/root")
                     put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-                    put("PROOT_NO_SECCOMP", "1")
+                    put("TERM", "xterm-256color")
+                    if (v.noSeccomp) put("PROOT_NO_SECCOMP", "1")
+                    for ((k, x) in extraEnv) put(k, x)
                 }
             }
             val p = pb.start()
-            val done = p.waitFor(15, TimeUnit.SECONDS)
-            val text = p.inputStream.bufferedReader().readText().trim().take(200)
+            val done = p.waitFor(timeoutSec, TimeUnit.SECONDS)
             if (!done) {
                 p.destroyForcibly()
-                out.add("opencode --version TIMEOUT (15 dtk)")
-            } else if (text.isNotEmpty()) {
-                out.add("opencode --version OK → $text")
-            } else {
-                val err = p.errorStream.bufferedReader().readText().trim().take(200)
-                out.add("opencode --version GAGAL stderr='$err'")
+                return ProotRun(false, null, "", "TIMEOUT ${timeoutSec} dtk")
             }
+            val outText = p.inputStream.bufferedReader().readText().trim()
+            val errText = p.errorStream.bufferedReader().readText().trim()
+            val code = p.exitValue()
+            ProotRun(code == 0, code, outText, errText)
         } catch (t: Throwable) {
-            out.add("opencode --version melempar: ${t.message}")
+            ProotRun(false, -1, "", "melempar: ${t.message ?: t.javaClass.simpleName}")
         }
-        return out
     }
 
     /**
@@ -431,7 +501,21 @@ class RuntimePlugin(private val context: Context) {
         try {
             // Kirim sebagai Map (codec → Map di Dart), bukan string JSON;
             // JSONObject mentah tidak dikenal StandardMessageCodec.
-            progressSink?.success(jsonToNative(event))
+            // C4/K2: EventSink wajib dipakai dari platform (main) thread —
+            // emitProgress dipanggil dari thread executor/watcher; tanpa
+            // posting ke main thread, event hilang/crash di perangkat
+            // nyata (stub harness menyembunyikan ini).
+            val payload = jsonToNative(event)
+            val sink = progressSink
+            if (sink != null) {
+                mainHandler.post {
+                    try {
+                        sink.success(payload)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "gagal emit progress (main): ${t.message}")
+                    }
+                }
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "gagal emit progress: ${t.message}")
         }
@@ -1837,6 +1921,13 @@ class RuntimePlugin(private val context: Context) {
 
             val total = 9 // jumlah tahap boot (B1)
 
+            // C4/K4: kunci start/stop — tanpa ini startServer yang sedang
+            // berjalan bisa menyalakan server BARU setelah pengguna menekan
+            // Hentikan (stop paralel), atau dua start bersamaan melahirkan
+            // dua proot berebut port. Diag (tahap 6, bisa ~20 dtk) tetap
+            // di dalam kunci supaya pemenang varian konsisten.
+            synchronized(startStopLock) {
+
             // ---- (1/9) pra-kondisi: libproot + rootfs + opencode --------
             bootLine(1, total, "periksa libproot.so", t0,
                 if (prootBinary() != null) "OK" else "FAIL",
@@ -1889,34 +1980,43 @@ class RuntimePlugin(private val context: Context) {
                 if (homeOk) "OK" else "FAIL",
                 if (!homeOk) "tidak bisa membuat ${homeInRootfs.path} — opencode akan exit-1 di mkdir" else null)
 
-            // ---- (6/9) diag bisect proot+opencode (B2) ------------------
+            // ---- (6/9) diag bisect + matriks varian (B2/C1) ------------
             val diag = diagSteps()
-            val diagOk = diag.any { it.endsWith("OK (echo proot-ok)") } && diag.any { it.startsWith("opencode --version OK") }
+            val prootShOk = diag.any { it.contains("/bin/sh OK") }
             for (d in diag) bootLine(6, total, "diagnostik", t0, "INFO", d)
-            if (!diag.any { it.endsWith("OK (echo proot-ok)") }) {
-                // proot rusak di perangkat ini — akar masalah pasti.
-                throw IllegalStateException("proot gagal menjalankan /bin/sh: ${diag.firstOrNull { it.contains("GAGAL") || it.contains("TIMEOUT") } ?: "tidak diketahui"}")
+            if (!prootShOk) {
+                // SEMUA varian proot gagal — akar masalah pasti; tampilkan
+                // baris galat varian pertama (exit+stderr) ke pengguna.
+                val firstFail = diag.firstOrNull { it.contains("GAGAL") || it.contains("TIMEOUT") }
+                    ?: "tidak diketahui"
+                throw IllegalStateException("proot gagal menjalankan /bin/sh: $firstFail")
             }
+            // sh gagal pada varian pemenang tapi opencode jalan → lanjut
+            // (non-fatal, catat saja).
 
-            // ---- (7/9) mulai proses serve -------------------------------
+            // ---- (7/9) mulai proses serve (varian pemenang) -----------
             // Buka server.log BARU per sesi (append dipisah tahun).
             val logFile = serverLogFile()
             val logStream = openServerLogForStart(logFile)
 
-            // "-0" fake-root: di dalam rootfs proses tampak sebagai root —
+            // Varian pemenang diag menentukan "-0" fake-root + seccomp.
+            // Default "-0": di dalam rootfs proses tampak sebagai root —
             // diperlukan agar `apt-get install` (syarat user: sandbox bisa
             // memasang paket apa pun untuk opencode) berjalan tanpa EPERM
             // di dpkg. Terbukti lokal: apt install gcc/git/python3/rust OK.
+            val variant = prootVariant
             val cmd = mutableListOf(
                 proot.absolutePath,
-                "-0",
+            )
+            if (variant.fakeRoot) cmd.add("-0")
+            cmd.addAll(listOf(
                 "-R", rootfs.absolutePath,
                 "-b", "${workDir.absolutePath}:/work",
                 "/bin/opencode",
                 "serve",
                 "--port", port.toString(),
                 "--hostname", LOOPBACK
-            )
+            ))
             Log.i(TAG, "startServer: ${cmd.joinToString(" ")}")
 
             val pb = ProcessBuilder(cmd).apply {
@@ -1925,7 +2025,7 @@ class RuntimePlugin(private val context: Context) {
                     put("HOME", "/root")
                     put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
                     put("TERM", "xterm-256color")
-                    put("PROOT_NO_SECCOMP", "1")
+                    if (variant.noSeccomp) put("PROOT_NO_SECCOMP", "1")
                 }
                 // Suntik env dari arg (kredensial dsb) ke dalam proses.
                 val keys = envJson.keys()
@@ -1966,7 +2066,15 @@ class RuntimePlugin(private val context: Context) {
                 lastDetail = "server siap (pid $pid, port $port)"
                 // B3: server hidup → foreground service + wake lock supaya
                 // tetap berjalan saat layar mati / Doze.
-                ServerForegroundService.start(context, "opencode v${version.ifEmpty { "siap" }} port $port")
+                // C4/K8: galat start (Android 12+ app background) tidak
+                // ditelan — tampil di boot log + lastDetail supaya pengguna
+                // tahu server bisa membeku saat layar mati.
+                val svcErr = ServerForegroundService.start(context, "opencode v${version.ifEmpty { "siap" }} port $port")
+                if (svcErr != null) {
+                    bootLine(8, total, "foreground service", t0, "WARN",
+                        "$svcErr — server tetap hidup tapi bisa membeku saat layar mati")
+                    lastDetail = "server siap; $svcErr"
+                }
             }
             bootLine(8, total, "tunggu /api/info siap", t0,
                 if (ready) "OK" else "FAIL",
@@ -2011,6 +2119,7 @@ class RuntimePlugin(private val context: Context) {
                         put("tail", serverLogTailLines(SERVER_LOG_TAIL_LINES).joinToString("\n"))
                     }
                 })
+            } // synchronized(startStopLock)
         } catch (t: Throwable) {
             Log.e(TAG, "startServer gagal", t)
             bootLine(9, 9, "BOOT GAGAL", t0, "FAIL", t.message ?: t.javaClass.simpleName)
@@ -2027,16 +2136,20 @@ class RuntimePlugin(private val context: Context) {
      * Stderr dipisah thread sendiri (log opencode-err: prefix).
      */
     private fun pipeServerLog(p: Process, logFile: File, logStream: FileOutputStream?) {
+        // C4/K10: jalur stdout TIDAK lagi memakai stream shared logStream —
+        // trimServerLog menulis ulang setengah file sementara stream shared
+        // menulis di offset LAMA (sparse NUL hole, log rusak justru saat
+        // dibutuhkan diagnosa). Kedua jalur kini append-per-baris di bawah
+        // serverLogLock (idem jalur stderr); logStream ditutup saja.
+        try { logStream?.close() } catch (_: Throwable) {}
         executor.execute {
             try {
                 p.inputStream.bufferedReader().forEachLine { line ->
-                    appendServerLogLine(logFile, logStream, line)
+                    appendServerLogLine(logFile, null, line)
                     Log.i(TAG, "opencode: $line")
                     parseServerPassword(line)
                 }
             } catch (ignored: Throwable) {
-            } finally {
-                try { logStream?.close() } catch (_: Throwable) {}
             }
         }
         executor.execute {
@@ -2118,7 +2231,14 @@ class RuntimePlugin(private val context: Context) {
      */
     private fun pollServerReady(port: Int, p: Process): Pair<Long, Boolean> {
         val start = System.currentTimeMillis()
-        for (round in 0 until SERVER_START_POLL_ROUNDS) {
+        // C4/K8: batas waktu nyata — 30 ronde bisa jadi ~80 dtk bila tiap
+        // fetch menyentuh connect/read timeout (2+2 dtk) padahal pesan
+        // klaim 21 dtk. Hentikan pada 21 dtk dinding.
+        val deadline = start + SERVER_START_POLL_ROUNDS * SERVER_START_POLL_DELAY_MS
+        var lastCode = -1
+        var round = 0
+        while (System.currentTimeMillis() < deadline) {
+            round++
             if (p.isAlive.not()) {
                 // Jangan timpa kesimpulan watcher ("mati permanen" /
                 // "restart #N") — poll kalah cepat dari watcher crash-loop.
@@ -2128,6 +2248,7 @@ class RuntimePlugin(private val context: Context) {
                 return Pair(System.currentTimeMillis() - start, false)
             }
             val code = try { fetchApiInfo(port) } catch (t: Throwable) { -1 }
+            lastCode = code
             if (code == 200) {
                 return Pair(System.currentTimeMillis() - start, true)
             }
@@ -2137,6 +2258,11 @@ class RuntimePlugin(private val context: Context) {
                 Log.d(TAG, "poll round $round: 401 password belum terparse — lanjut tunggu")
             }
             Thread.sleep(SERVER_START_POLL_DELAY_MS)
+        }
+        // C4/K8: sebab spesifik bila masih 401 sampai batas — password
+        // server tidak pernah terbaca dari stdout (baris format berubah?).
+        if (lastCode == 401 && serverPassword == null) {
+            lastDetail = "server hidup tapi password tidak terbaca dari stdout (401) — cek server.log"
         }
         return Pair(System.currentTimeMillis() - start, false)
     }
@@ -2260,21 +2386,27 @@ class RuntimePlugin(private val context: Context) {
                         // PROOT_NO_SECCOMP + PATH sehingga kredensial hilang
                         // setelah restart otomatis.
                         val workDir = lastWorkDir ?: context.filesDir
+                        // C1: pakai varian pemenang diag (fake-root/seccomp)
+                        // — sama dengan startServer supaya restart tidak
+                        // jatuh ke varian yang gagal di perangkat.
+                        val variant = prootVariant
                         val cmd = mutableListOf(
                             prootBinary()?.absolutePath ?: return@Thread,
-                            "-0",
+                        )
+                        if (variant.fakeRoot) cmd.add("-0")
+                        cmd.addAll(listOf(
                             "-R", rootfsDir().absolutePath,
                             "-b", "${workDir.absolutePath}:/work",
                             "/bin/opencode", "serve",
                             "--port", serverPort.toString(),
                             "--hostname", LOOPBACK
-                        )
+                        ))
                         val pb = ProcessBuilder(cmd)
                         pb.environment().apply {
                             put("HOME", "/root")
                             put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
                             put("TERM", "xterm-256color")
-                            put("PROOT_NO_SECCOMP", "1")
+                            if (variant.noSeccomp) put("PROOT_NO_SECCOMP", "1")
                             val keys = lastEnv.keys()
                             while (keys.hasNext()) {
                                 val k = keys.next()
@@ -2287,6 +2419,14 @@ class RuntimePlugin(private val context: Context) {
                         if (!homeInRootfs.isDirectory) homeInRootfs.mkdirs()
                         val logFile = serverLogFile()
                         val logStream = openServerLogAppend(logFile)
+                        // C4/K5: re-cek generation/watcherStop tepat sebelum
+                        // spawn — stopInternal yang berjalan sesaat setelah cek
+                        // awal bisa lolos; tanpa ini watcher lama men-spawn
+                        // proot BARU setelah stop → dua server bersamaan.
+                        if (watcherStop.get() || generation.get() != myGeneration) {
+                            logStream?.close()
+                            return@Thread
+                        }
                         val p2 = pb.start()
                         process = p2
                         pid = pidOf(p2).toInt()
@@ -2329,46 +2469,51 @@ class RuntimePlugin(private val context: Context) {
     }
     // --- stopServer ---------------------------------------------------------
     private fun stopInternal(killForcibly: Boolean) {
-        watcherStop.set(true)
-        generation.incrementAndGet() // membatalkan watcher lama
-        val p = process
-        process = null
-        if (p != null) {
-            try {
-                // Destroy process tree: proot + anak-anaknya.
-                // Android tidak punya Process.destroyForcibly untuk tree, jadi
-                // SIGKILL group via kill -9 -PID bila tersedia, lalu destroy().
-                // K4 (audit 2026-12-07): pidOf = -1 di Android <14 —
-                // "kill -TERM --1" memberi sinyal ke SEMUA proses UID
-                // aplikasi termasuk app sendiri (exit mendadak saat
-                // Hentikan/Mulai). Shell-kill hanya bila pid valid; fallback
-                // destroy() ke child selalu berjalan.
-                val pidToKill = pidOf(p)
-                if (pidToKill > 0) {
-                    try {
-                        val killer = ProcessBuilder("sh", "-c", "kill -TERM -${pidToKill} 2>/dev/null || kill -TERM ${pidToKill}")
-                            .start()
-                        killer.waitFor(5, TimeUnit.SECONDS)
-                    } catch (ignored: Throwable) {
-                    }
-                    Thread.sleep(300)
-                }
-                if (p.isAlive) {
-                    if (killForcibly && pidToKill > 0) {
+        // C4/K4: dipanggil dari startServer (pra-start bersih-bersih) dan
+        // stopServer — kunci sama supaya tidak balapan dengan watcher
+        // restart yang sedang men-spawn proses baru.
+        synchronized(startStopLock) {
+            watcherStop.set(true)
+            generation.incrementAndGet() // membatalkan watcher lama
+            val p = process
+            process = null
+            if (p != null) {
+                try {
+                    // Destroy process tree: proot + anak-anaknya.
+                    // Android tidak punya Process.destroyForcibly untuk tree, jadi
+                    // SIGKILL group via kill -9 -PID bila tersedia, lalu destroy().
+                    // K4 (audit 2026-12-07): pidOf = -1 di Android <14 —
+                    // "kill -TERM --1" memberi sinyal ke SEMUA proses UID
+                    // aplikasi termasuk app sendiri (exit mendadak saat
+                    // Hentikan/Mulai). Shell-kill hanya bila pid valid; fallback
+                    // destroy() ke child selalu berjalan.
+                    val pidToKill = pidOf(p)
+                    if (pidToKill > 0) {
                         try {
-                            ProcessBuilder("sh", "-c", "kill -9 -${pidToKill} 2>/dev/null || kill -9 ${pidToKill}").start()
+                            val killer = ProcessBuilder("sh", "-c", "kill -TERM -${pidToKill} 2>/dev/null || kill -TERM ${pidToKill}")
+                                .start()
+                            killer.waitFor(5, TimeUnit.SECONDS)
                         } catch (ignored: Throwable) {
                         }
+                        Thread.sleep(300)
                     }
-                    p.destroy()
+                    if (p.isAlive) {
+                        if (killForcibly && pidToKill > 0) {
+                            try {
+                                ProcessBuilder("sh", "-c", "kill -9 -${pidToKill} 2>/dev/null || kill -9 ${pidToKill}").start()
+                            } catch (ignored: Throwable) {
+                            }
+                        }
+                        p.destroy()
+                    }
+                    p.waitFor(3, TimeUnit.SECONDS)
+                    if (p.isAlive) {
+                        p.destroyForcibly()
+                        p.waitFor(2, TimeUnit.SECONDS)
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "stopServer cleanup: ${t.message}")
                 }
-                p.waitFor(3, TimeUnit.SECONDS)
-                if (p.isAlive) {
-                    p.destroyForcibly()
-                    p.waitFor(2, TimeUnit.SECONDS)
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "stopServer cleanup: ${t.message}")
             }
         }
     }
@@ -2550,11 +2695,15 @@ class RuntimePlugin(private val context: Context) {
         val procDir = File("/proc")
         val dirs = procDir.listFiles() ?: return actions
         val ownPid = pid
+        // C4/K9: proot milik execInRootfs yang sedang berjalan (mis. apt-get
+        // install panjang) TIDAK boleh dibunuh — rootfs bisa korup
+        // setengah-install. Simpan pid mereka saat spawn (execInRootfs).
         for (d in dirs) {
             val pidStr = d.name
             if (!pidStr.all { it.isDigit() } || pidStr.isEmpty()) continue
             val pidInt = try { pidStr.toInt() } catch (_: Throwable) { continue }
             if (pidInt <= 0 || pidInt == ownPid) continue
+            if (execPids.contains(pidInt)) continue
             val cmdline = try {
                 String(java.nio.file.Files.readAllBytes(File(d, "cmdline").toPath()), Charsets.UTF_8)
             } catch (_: Throwable) {
@@ -2610,20 +2759,30 @@ class RuntimePlugin(private val context: Context) {
             val proot = prootBinary()
                 ?: throw IllegalStateException("libproot.so belum ada (build CI build-proot)")
 
-            // "-0" fake-root — sama dengan startServer: agar perintah
-            // ber-privilege (apt-get install, dpkg) bisa dijalankan user
-            // lewat execInRootfs. Memerlukan rootfs v2 (apt lengkap).
-            val pb = ProcessBuilder(
-                proot.absolutePath,
-                "-0",
+            // C1: varian pemenang diag — "-0" fake-root hanya bila varian
+            // itu yang hidup di perangkat (agar perintah ber-privilege
+            // seperti apt-get install tetap bisa jalan bila memungkinkan).
+            val variant = prootVariant
+            val argv = mutableListOf(proot.absolutePath)
+            if (variant.fakeRoot) argv.add("-0")
+            argv.addAll(listOf(
                 "-R", rootfsDir().absolutePath,
                 "-b", "${context.filesDir.absolutePath}:/work",
                 "/bin/sh", "-c", cmd
-            ).apply {
-                environment().put("PROOT_NO_SECCOMP", "1")
+            ))
+            val pb = ProcessBuilder(argv).apply {
+                environment().apply {
+                    put("HOME", "/root")
+                    put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                    if (variant.noSeccomp) put("PROOT_NO_SECCOMP", "1")
+                }
             }
 
             val p = pb.start()
+            // C4/K9: catat pid exec supaya killOrphanProot tidak membunuh
+            // perintah panjang (apt-get) yang sedang berjalan.
+            val execPid = pidOf(p).toInt()
+            if (execPid > 0) execPids.add(execPid)
             val stdout = StringBuilder()
             val stderr = StringBuilder()
             val tOut = executor.submit {
@@ -2632,39 +2791,63 @@ class RuntimePlugin(private val context: Context) {
             val tErr = executor.submit {
                 p.errorStream.bufferedReader().forEachLine { stderr.appendLine(it) }
             }
-            var finished = false
-            val watcherF = executor.submit(Callable<Boolean> {
-                try {
-                    p.waitFor()
-                    true
-                } catch (t: Throwable) {
+            try {
+                var finished = false
+                val watcherF = executor.submit(Callable<Boolean> {
+                    try {
+                        p.waitFor()
+                        true
+                    } catch (t: Throwable) {
+                        false
+                    }
+                })
+                finished = try {
+                    watcherF.get(timeoutMs, TimeUnit.MILLISECONDS)
+                } catch (t: TimeoutException) {
                     false
                 }
-            })
-            finished = try {
-                watcherF.get(timeoutMs, TimeUnit.MILLISECONDS)
-            } catch (t: TimeoutException) {
-                false
-            }
-            if (!finished) {
-                p.destroyForcibly()
-                tOut.cancel(true)
-                tErr.cancel(true)
+                if (!finished) {
+                    p.destroyForcibly()
+                    // C4/K6: SIGKILL butuh beberapa ms sampai EOF — tunggu
+                    // pembaca selesai dulu (maks 5 dtk) supaya StringBuilder
+                    // tidak ditulis bersamaan oleh thread pembaca saat string
+                    // dibangun (race → output terpotong/AIOOBE).
+                    try {
+                        tOut.get(5, TimeUnit.SECONDS)
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        tErr.get(5, TimeUnit.SECONDS)
+                    } catch (_: Throwable) {
+                    }
+                    result.successJson(JSONObject()
+                        .put("ok", false)
+                        .put("exitCode", -1)
+                        .put("stdout", stdout.toString())
+                        .put("stderr", stderr.toString() + "\n[timeout setelah ${timeoutMs}ms]"))
+                    return
+                }
+                // C4/K6: proses sudah mati → EOF dekat; drain tanpa timeout
+                // ketat 2 dtk yang membuang output besar (TimeoutException dulu
+                // membuat balasan ok:false padahal perintah selesai exit 0).
+                try {
+                    tOut.get(30, TimeUnit.SECONDS)
+                } catch (_: Throwable) {
+                }
+                try {
+                    tErr.get(30, TimeUnit.SECONDS)
+                } catch (_: Throwable) {
+                }
+                val exitCode = try { p.exitValue() } catch (ignored: Throwable) { -1 }
                 result.successJson(JSONObject()
-                    .put("ok", false)
-                    .put("exitCode", -1)
+                    .put("ok", exitCode == 0)
+                    .put("exitCode", exitCode)
                     .put("stdout", stdout.toString())
-                    .put("stderr", stderr.toString() + "\n[timeout setelah ${timeoutMs}ms]"))
-                return
+                    .put("stderr", stderr.toString()))
+            } finally {
+                // C4/K9: lepas pid exec — selesai (apa pun hasilnya).
+                if (execPid > 0) execPids.remove(execPid)
             }
-            tOut.get(2, TimeUnit.SECONDS)
-            tErr.get(2, TimeUnit.SECONDS)
-            val exitCode = try { p.exitValue() } catch (ignored: Throwable) { -1 }
-            result.successJson(JSONObject()
-                .put("ok", exitCode == 0)
-                .put("exitCode", exitCode)
-                .put("stdout", stdout.toString())
-                .put("stderr", stderr.toString()))
         } catch (t: Throwable) {
             Log.e(TAG, "execInRootfs gagal", t)
             result.successJson(JSONObject()
@@ -2707,7 +2890,12 @@ class RuntimePlugin(private val context: Context) {
             val url = "http://$LOOPBACK:$serverPort${if (path.startsWith("/")) path else "/$path"}"
             val c = newConnection(url)
             c.connectTimeout = HTTP_TIMEOUT_MS
-            c.readTimeout = 60_000
+            // C4/D4: POST /wait adalah long-poll — read timeout 60 dtk
+            // memotong sesi agent yang berjalan lama lalu Dart melaporkan
+            // "Server tidak merespons" padahal server hidup dan agent masih
+            // bekerja. Beri jalur khusus read timeout panjang untuk /wait.
+            val isWaitPath = path.contains("/wait")
+            c.readTimeout = if (isWaitPath) 10 * 60_000 else 60_000
             c.requestMethod = method
             val keys = headersJson.keys()
             while (keys.hasNext()) {

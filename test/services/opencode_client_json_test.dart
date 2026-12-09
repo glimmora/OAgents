@@ -105,7 +105,7 @@ void main() {
       final res = await client.getInfo();
       final err = res as ApiErr<Map<String, dynamic>>;
       expect(err.code, 401);
-      expect(err.message, contains('Autentikasi gagal'));
+      expect(err.message, contains('Autentikasi server opencode gagal'));
       expect(err.fallback, isEmpty);
     });
 

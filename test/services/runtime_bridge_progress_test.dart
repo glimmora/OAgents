@@ -176,16 +176,28 @@ void main() {
 
   group('progressEvents() langsung (tanpa installRootfs)', () {
     test('stream publik membaca event yang sama', () async {
+      // C4/D1: progressEvents() kini broadcast puna — pemanggilan pertama
+      // progressEvents() menyalakan listener native SEKALI (sink tunggal
+      // Kotlin). Urutan benar: mock dipasang → subscriber broadcast
+      // dipasang → progressEvents() dipanggil (menyalakan listener →
+      // onListen mock memancar event → subscriber menerima).
       fakeProgress([
         <String, dynamic>{'stage': 'downloading', 'pct': 45},
       ]);
       final received = <ProgressEvent>[];
-      await for (final e in bridge.progressEvents()) {
-        received.add(e);
-      }
-      expect(received, hasLength(1));
-      expect(received.single.stage, RuntimeStage.downloading);
-      expect(received.single.pct, 45);
+      // Subscriber broadcast dipasang SEBELUM listener native aktif
+      // (pemanggilan progressEvents() di bawah yang menyalakannya).
+      final sub = bridge.progressEvents().listen(received.add);
+      // Pemanggilan pertama ini menyalakan listener native → event
+      // mengalir ke sub; stream broadcast tidak pernah selesai (jangan
+      // await first tanpa batas — cukup drain event pertama lewat
+      // microtask + delay).
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      await sub.cancel();
+      expect(received, isNotEmpty);
+      expect(received.first.stage, RuntimeStage.downloading);
+      expect(received.first.pct, 45);
     });
   });
 }

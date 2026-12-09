@@ -104,9 +104,9 @@ class ServerForegroundService : Service() {
         const val EXTRA_DETAIL = "detail"
         const val EXTRA_RUNNING = "running"
 
-        /** Mulai service foreground (dipanggil RuntimePlugin saat server hidup). */
-        fun start(context: Context, detail: String) {
-            try {
+        /** Mulai service foreground; return pesan galat (null = sukses). */
+        fun start(context: Context, detail: String): String? {
+            return try {
                 val intent = Intent(context, ServerForegroundService::class.java)
                     .putExtra(EXTRA_DETAIL, detail)
                     .putExtra(EXTRA_RUNNING, true)
@@ -115,8 +115,14 @@ class ServerForegroundService : Service() {
                 } else {
                     context.startService(intent)
                 }
+                null
             } catch (t: Throwable) {
-                android.util.Log.w("OAgents", "gagal mulai foreground service: ${t.message}")
+                // C4/K8: jangan telan — Android 12+ menolak FGS saat app
+                // di background (ForegroundServiceStartNotAllowedException);
+                // pengguna harus tahu server bisa membeku saat Doze.
+                val msg = "foreground service gagal: ${t.javaClass.simpleName} ${t.message ?: ""}"
+                android.util.Log.w("OAgents", msg)
+                msg
             }
         }
 

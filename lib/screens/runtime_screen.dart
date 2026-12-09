@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:provider/provider.dart';
 
 import 'package:oagents/models/runtime_status.dart';
@@ -112,7 +113,11 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
 
   void _logAdd(String line) {
     final stamp = DateTime.now().toIso8601String().substring(11, 19);
-    setState(() => _log.add('$stamp $line'));
+    // C4/D7: dipanggil dari konteks asinkron (impor/start/repair) —
+    // setState setelah dispose melontarkan galat.
+    if (mounted) {
+      setState(() => _log.add('$stamp $line'));
+    }
     if (_log.length > 300) {
       _log.removeRange(0, _log.length - 300);
     }
@@ -156,18 +161,22 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
   Future<void> _refreshRootfs() async {
     try {
       final s = await _bridge.rootfsStatus();
-      setState(() => _rootfs = s);
+      if (mounted) {
+        setState(() => _rootfs = s);
+      }
     } on BridgeException catch (e) {
-      setState(() => _error = e.message);
+      if (mounted) setState(() => _error = e.message);
     }
   }
 
   Future<void> _refreshServer() async {
     try {
       final s = await _bridge.serverStatus();
-      setState(() => _server = s);
+      if (mounted) {
+        setState(() => _server = s);
+      }
     } on BridgeException catch (e) {
-      setState(() => _error = e.message);
+      if (mounted) setState(() => _error = e.message);
     }
   }
 
@@ -182,6 +191,14 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
 
   Future<void> _install() async {
     if (_busy) return;
+    // C3: lingkungan sudah terpasang → konfirmasi eksplisit Timpa/Batal
+    // (pasang ulang = unduh + ekstraksi menimpa rootfs lama; tanpa dialog
+    // ini tombol "Pasang Lingkungan" bisa terinjak tanpa sengaja).
+    if (_rootfs?.installed == true) {
+      final confirmed = await _confirmReinstall();
+      if (!confirmed) return;
+      if (_busy || !mounted) return;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -221,14 +238,16 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
       // sesungguhnya dari rootfsStatus() — kartu progress hilang dan kartu
       // lingkungan kembali menampilkan "Terpasang" (bar disembunyikan).
       await _refreshRootfs();
-      setState(() {
-        _busy = false;
-        _stage = _rootfs?.ok == true ? RuntimeStage.ready : RuntimeStage.idle;
-        _rawStage = '';
-        _pct = 0;
-        _detail = '';
-        _ev = null;
-      });
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _stage = _rootfs?.ok == true ? RuntimeStage.ready : RuntimeStage.idle;
+          _rawStage = '';
+          _pct = 0;
+          _detail = '';
+          _ev = null;
+        });
+      }
     }
   }
 
@@ -386,10 +405,12 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
         _stage = RuntimeStage.error;
       });
     } finally {
-      setState(() {
-        _busy = false;
-        _busyLabel = '';
-      });
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyLabel = '';
+        });
+      }
       // Status resmi dari refresh (bukan hasil polling) supaya kartu
       // akurat — kecuali polling sudah membuktikan running.
       await _refreshServer();
@@ -439,10 +460,12 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
       _logAdd('Galat: ${e.message}');
       setState(() => _error = e.message);
     } finally {
-      setState(() {
-        _busy = false;
-        _busyLabel = '';
-      });
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyLabel = '';
+        });
+      }
       await _refreshServer();
     }
   }
@@ -475,12 +498,14 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
       _logAdd('Galat: ${e.message}');
       setState(() => _error = e.message);
     } finally {
-      setState(() {
-        _busy = false;
-        _busyLabel = '';
-        _rawStage = '';
-        _detail = '';
-      });
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyLabel = '';
+          _rawStage = '';
+          _detail = '';
+        });
+      }
       // Status lingkungan + server diperbarui setelah perbaikan (repair
       // bisa memulai ulang server yang mati).
       await _refreshAll();
@@ -595,21 +620,57 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
         // Status sesungguhnya dari refresh — kartu progress hilang dan
         // kartu lingkungan kembali akurat (idiom finally _install).
         await _refreshAll();
-        setState(() {
-          _busy = false;
-          _stage = _rootfs?.ok == true ? RuntimeStage.ready : RuntimeStage.idle;
-          _rawStage = '';
-          _pct = 0;
-          _detail = '';
-          _ev = null;
-        });
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _stage =
+                _rootfs?.ok == true ? RuntimeStage.ready : RuntimeStage.idle;
+            _rawStage = '';
+            _pct = 0;
+            _detail = '';
+            _ev = null;
+          });
+        }
       }
     }
   }
 
+  /// C3: dialog konfirmasi pasang-ulang saat lingkungan SUDAH terpasang —
+  /// pengguna memilih "Timpa" (unduh+ekstraksi ulang) atau "Batal".
+  Future<bool> _confirmReinstall() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Timpa lingkungan?'),
+        content: const Text(
+          'Lingkungan sudah terpasang. Memasang ulang akan mengunduh dan '
+          'menimpa rootfs lama (rootfs dibuat ulang dari awal) — sesi chat '
+          'lokal tetap aman di /work, tetapi paket yang pernah dipasang di '
+          'dalam sandbox akan hilang.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Timpa'),
+          ),
+        ],
+      ),
+    );
+    return ok ?? false;
+  }
+
   /// Dialog konfirmasi impor: nama berkas + ukuran + peringatan durasi
   /// ekstraksi. True hanya bila pengguna menekan "Impor".
+  ///
+  /// C3: bila lingkungan SUDAH terpasang, dialog memperingatkan bahwa
+  /// impor akan MENIMPA lingkungan lama (rootfs lama dibuang) — pengguna
+  /// memilih Timpa atau Batal secara sadar.
   Future<bool> _confirmImport(String name, String path) async {
+    final installed = _rootfs?.installed == true;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -622,6 +683,14 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
             const SizedBox(height: 4),
             Text('Ukuran: ${_fileSizeLabel(path)}'),
             const SizedBox(height: 12),
+            if (installed) ...[
+              const Text(
+                'Lingkungan sudah terpasang — impor ini akan MENIMPA '
+                'lingkungan lama (rootfs dibuat ulang).',
+                style: TextStyle(color: Colors.orangeAccent),
+              ),
+              const SizedBox(height: 12),
+            ],
             const Text(
               'Ekstraksi butuh beberapa menit — jangan tutup app selama '
               'proses berjalan.',
@@ -635,7 +704,7 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Impor'),
+            child: Text(installed ? 'Timpa' : 'Impor'),
           ),
         ],
       ),
@@ -912,6 +981,24 @@ class _LogCardState extends State<_LogCard> {
     return ZPalette.darkMuted;
   }
 
+  /// C2: salin seluruh Log bootstrap ke clipboard — pengguna bisa
+  /// menempelkannya ke laporan bug tanpa screenshot (diagnosis jadi
+  /// lengkap: semua tahap boot + galat).
+  Future<void> _copyLog() async {
+    final text = widget.log.join('\n');
+    // setData dibuang (fire-and-forget): platform clipboard di beberapa
+    // lingkungan tidak membalas — jangan gantung snackbar konfirmasi di
+    // jawaban platform.
+    unawaited(Clipboard.setData(ClipboardData(text: text)));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Log bootstrap disalin ke clipboard.'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final log = widget.log;
@@ -928,21 +1015,33 @@ class _LogCardState extends State<_LogCard> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Row(
+            Row(
               children: [
-                Icon(
+                const Icon(
                   Icons.terminal_outlined,
                   size: 18,
                   color: ZPalette.primary,
                 ),
-                SizedBox(width: 8),
-                Text(
+                const SizedBox(width: 8),
+                const Text(
                   'Log bootstrap',
                   style: TextStyle(
                     fontWeight: FontWeight.w600,
                     color: Colors.white,
                     fontSize: 14,
                   ),
+                ),
+                const Spacer(),
+                // C2: ikon salin log — selalu aktif (log kosong pun boleh
+                // disalin sebagai bukti "tidak ada aktivitas").
+                IconButton(
+                  tooltip: 'Salin Log bootstrap',
+                  icon: const Icon(
+                    Icons.copy_outlined,
+                    size: 18,
+                    color: ZPalette.darkMuted,
+                  ),
+                  onPressed: _copyLog,
                 ),
               ],
             ),

@@ -171,6 +171,11 @@ class OpencodeClient {
   }) async* {
     String? cursor = after;
     var zeroStatusRetries = 0;
+    // C4/D2: retry terbatas untuk SEMUA kategori galat (bukan hanya
+    // status 0) — BridgeException & 5xx dulu loop abadi (tiap 2 dtk,
+    // selamanya, baterai/CPU); 401 (server hidup tapi auth belum siap)
+    // ikut terhitung supaya tidak berputar tanpa akhir.
+    var channelOrServerErrorRetries = 0;
     while (true) {
       final path = StringBuffer('/api/session/$sessionId/log?follow=true');
       if (cursor != null && cursor.isNotEmpty) path.write('&after=$cursor');
@@ -178,7 +183,9 @@ class OpencodeClient {
       try {
         res = await bridge.httpProxy(method: 'GET', path: path.toString());
       } on BridgeException catch (e) {
+        channelOrServerErrorRetries++;
         onRetry?.call(e.message);
+        if (channelOrServerErrorRetries >= 3) return;
         await Future<void>.delayed(followRetryDelay);
         continue;
       }
@@ -192,11 +199,24 @@ class OpencodeClient {
         await Future<void>.delayed(followRetryDelay);
         continue;
       }
-      if (res.status >= 500) {
-        onRetry?.call('Server galat ${res.status}, mencoba ulang…');
+      if (res.status == 401) {
+        // Server hidup tapi password belum terparse/disuntik — tunggu
+        // sebentar, maksimal 5x (biasanya siap <2 dtk).
+        channelOrServerErrorRetries++;
+        if (channelOrServerErrorRetries >= 5) return;
         await Future<void>.delayed(followRetryDelay);
         continue;
       }
+      if (res.status >= 500) {
+        channelOrServerErrorRetries++;
+        onRetry?.call('Server galat ${res.status}, mencoba ulang…');
+        if (channelOrServerErrorRetries >= 3) return;
+        await Future<void>.delayed(followRetryDelay);
+        continue;
+      }
+      // Balasan sehat — reset hitungan galat.
+      channelOrServerErrorRetries = 0;
+      zeroStatusRetries = 0;
       final events = <Map<String, dynamic>>[];
       final parser = SseParser(events.add);
       parser.push(res.body);
@@ -364,7 +384,11 @@ class OpencodeClient {
       case 400:
         return 'Permintaan ditolak server (400).';
       case 401:
-        return 'Autentikasi gagal — periksa API key provider (401).';
+        // C4/D6: 401 dari server opencode LOKAL paling sering karena
+        // password server belum terparse/disuntik — bukan kredensial
+        // provider. Jangan menyesatkan pengguna ke pengaturan API key.
+        return 'Autentikasi server opencode gagal (401) — coba ulang '
+            'sebentar / mulai ulang server di tab Runtime.';
       case 404:
         return 'Sumber daya tidak ditemukan (404).';
       case 409:

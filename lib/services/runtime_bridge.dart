@@ -111,14 +111,49 @@ class RuntimeBridge {
   }
 
   /// Event `oagents/progress` mentah sebagai stream bertipe aman.
-  /// Kotlin versi lama mengirim event sebagai string JSON — ikut diterima.
+  ///
+  /// C4/D1: BROADCAST STREAM PUNA — Kotlin hanya punya SATU field sink;
+  /// kalau beberapa pemanggil listen langsung ke EventChannel (layar +
+  /// installRootfs + impor), sink terakhir MENIMPA sebelumnya dan
+  /// cancel salah satu meng-nol-kan sink → langganan permanen layar
+  /// mati setelah pemasangan/impor pertama (boot log tak pernah muncul
+  /// lagi). Solusi: satu langganan broadcast di sini, semua pemanggil
+  /// menerima stream yang sama dan bebas subscribe/cancel tanpa saling
+  /// membunuh.
   Stream<ProgressEvent> progressEvents() {
-    return _events.receiveBroadcastStream().map((raw) {
-      final map = _ensureMapOrNull(raw);
-      if (map != null) return ProgressEvent.fromJson(map);
-      return const ProgressEvent(stage: RuntimeStage.idle, pct: 0, detail: '');
-    });
+    // Panggilan pertama membuat langganan broadcast; panggilan berikutnya
+    // mengembalikan stream yang sama (identitas map controller).
+    // Langganan EventChannel sengaja TIDAK dibatalkan selama app hidup
+    // (sink tunggal di Kotlin) — controller broadcast yang dikonsumsi
+    // ulang tiap layar.
+    _progressBroadcast ??= StreamController<ProgressEvent>.broadcast();
+    if (!_progressListenStarted) {
+      _progressListenStarted = true;
+      _events.receiveBroadcastStream().listen(
+        (raw) {
+          // Kompatibilitas Kotlin lama: event bisa berupa string JSON —
+          // diterjemahkan; non-Map non-JSON didegradasi idle pct 0
+          // (tanpa memutus stream).
+          final map = _ensureMapOrNull(raw);
+          if (map != null) {
+            _progressBroadcast?.add(ProgressEvent.fromJson(map));
+          } else {
+            _progressBroadcast?.add(
+              const ProgressEvent(stage: RuntimeStage.idle, pct: 0, detail: ''),
+            );
+          }
+        },
+        onError: (Object e) {
+          debugPrint('progressEvents kanal error: $e');
+        },
+        cancelOnError: false,
+      );
+    }
+    return _progressBroadcast!.stream;
   }
+
+  StreamController<ProgressEvent>? _progressBroadcast;
+  bool _progressListenStarted = false;
 
   /// `importBundle` — pasang paket OFFLINE "rootfs+opencode.tar.gz" yang
   /// dipilih pengguna dari storage ([path] absolut dari cache file_picker).
@@ -178,7 +213,13 @@ class RuntimeBridge {
   /// `stopServer` — SIGTERM pid tree proot.
   Future<bool> stopServer() async {
     final raw = await _invoke('stopServer');
-    return _ensureMap(raw)['ok'] == true;
+    final map = _ensureMap(raw);
+    // C4/D9: sertakan sebab kegagalan (dulu cuma "gagal berhenti" tanpa
+    // kenapa — field error native ditelan).
+    if (map['ok'] != true && map['error'] != null) {
+      throw BridgeException(map['error'].toString());
+    }
+    return map['ok'] == true;
   }
 
   /// `serverStatus` — healthcheck `/api/info` oleh Kotlin.
@@ -236,7 +277,11 @@ class RuntimeBridge {
       ok: map['ok'] == true,
       exitCode: _toInt(map['exitCode']),
       stdout: map['stdout']?.toString() ?? '',
-      stderr: map['stderr']?.toString() ?? '',
+      // C4/D9: bila gagal tanpa stderr, sebutkan error native (dulu
+      // galat asli "ok:false, error" tidak pernah terlihat pengguna).
+      stderr: (map['stderr']?.toString() ?? '').isNotEmpty
+          ? map['stderr'].toString()
+          : map['error']?.toString() ?? '',
     );
   }
 

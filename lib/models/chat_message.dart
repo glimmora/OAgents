@@ -46,7 +46,7 @@ class PermissionRequest {
   final String summary;
   final String sessionId;
 
-  /// `null` = belum diputuskan, `true` = disetujuji, `false` = ditolak.
+  /// `null` = belum diputuskan, `true` = disetujui, `false` = ditolak.
   /// Mutable secara sadar: diputuskan satu kali dari kartu izin inline,
   /// karenanya constructor tidak const dan kelas tidak dipakai sebagai nilai
   /// konst di UI.

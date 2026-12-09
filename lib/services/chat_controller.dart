@@ -220,7 +220,26 @@ class ChatController extends ChangeNotifier {
     if (trimmed.isEmpty || _sending) return;
     await ensureSession();
     final sessionId = _sessionId;
-    if (sessionId == null) return;
+    if (sessionId == null) {
+      // C4/D8: sesi gagal dibuat (server mati/belum siap) — pesan user
+      // TIDAK boleh lenyap: tampilkan sebagai gagal terkirim + Kirim
+      // ulang (dulu `return` polos — teks yang diketik hilang).
+      _messages.add(
+        ChatMessage(
+          role: ChatRole.user,
+          text: trimmed,
+          timestamp: DateTime.now(),
+          error: true,
+        ),
+      );
+      _markLastUserMessageFailed();
+      _addStatus(
+        'Sesi belum terbentuk — pesan ditandai gagal terkirim. Tekan '
+        'Mulai Server di tab Runtime, lalu "Kirim ulang".',
+        error: true,
+      );
+      return;
+    }
 
     _messages.add(
       ChatMessage(
@@ -572,11 +591,26 @@ class ChatController extends ChangeNotifier {
         _permissions.remove(request);
         _addStatus(
           allowed
-              ? 'Izin ${request.tool} disetujuji — eksekusi lanjut.'
+              ? 'Izin ${request.tool} disetujui — eksekusi lanjut.'
               : 'Izin ${request.tool} ditolak — eksekusi berhenti.',
           icon: allowed ? 'ok' : 'warn',
         );
       case ApiErr(:final message):
+        // C4/D5: keputusan gagal terkirim → aktifkan lagi tombol izin
+        // (dulu `decided` tetap terisi → Setuju/Tolak mati selamanya dan
+        // agent menggantung menunggu keputusan yang tak pernah sampai).
+        request.decided = null;
+        final reset = PermissionRequest(
+          requestId: request.requestId,
+          tool: request.tool,
+          summary: request.summary,
+          sessionId: request.sessionId,
+          decided: null,
+        );
+        final resetIdx = _permissions.indexOf(updated);
+        if (resetIdx >= 0) {
+          _permissions[resetIdx] = reset;
+        }
         _addStatus(
           'Gagal mengirim keputusan izin — $message',
           error: true,

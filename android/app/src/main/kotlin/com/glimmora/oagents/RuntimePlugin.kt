@@ -248,6 +248,13 @@ class RuntimePlugin(private val context: Context) {
             out.add("libproot.so tidak ditemukan di nativeLibraryDir")
             return out
         }
+        // J3: satu baris konteks perangkat — SIGSYS/159 sangat spesifik
+        // kernel+ROM; tanpa ini laporan pengguna tidak bisa dibandingkan.
+        out.add(
+            "perangkat: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} " +
+                "· Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}) " +
+                "· kernel ${System.getProperty("os.version") ?: "?"}"
+        )
         // ---- matriks varian: cari varian yang menghidupkan /bin/sh ----
         val variants = listOf(
             ProotVariant(fakeRoot = true, noSeccomp = true),
@@ -256,6 +263,7 @@ class RuntimePlugin(private val context: Context) {
             ProotVariant(fakeRoot = false, noSeccomp = false),
         )
         var won: ProotVariant? = null
+        var sigsysCount = 0 // J3: hitung varian yang mati oleh SIGSYS(159)
         for ((i, v) in variants.withIndex()) {
             val r = runProotShell(proot, v)
             val label = "varian ${i + 1}/${variants.size} ${v.label()}"
@@ -265,9 +273,26 @@ class RuntimePlugin(private val context: Context) {
                 break
             }
             out.add("$label GAGAL exit=${r.exit} stderr='${r.err.take(160)}'")
+            if (r.exit == 159) sigsysCount++
+            // J3: SIGSYS = kernel membunuh proot (seccomp/ptrace filter ROM).
+            // Dua varian 159 berurutan → dua sisanya hampir pasti sama
+            // (filter kernel tidak peduli flag proot) — berhenti lebih awal
+            // supaya boot tidak menunggu jeda varian 3+4 sia-sia.
+            if (sigsysCount >= 2 && i == 1) {
+                out.add("2 varian pertama mati oleh SIGSYS (exit 159) — varian sisa diskip: blok ada di kernel/ROM, bukan di flag proot")
+                break
+            }
         }
         if (won == null) {
-            out.add("SEMUA varian proot gagal menjalankan /bin/sh — perangkat/kernel ini tidak kompatibel dengan proot (kirim Log bootstrap)")
+            out.add(
+                if (sigsysCount > 0) {
+                    "KERNEL/ROM PERANGKAT INI MEMBLOKIR PROOT (SIGSYS/159) — bukan bug aplikasi dan bukan kesalahan instalasi. " +
+                        "Opsi: (1) uji di perangkat/fisik lain; (2) coba ROM/kernel berbeda; (3) bila di emulator, gunakan image " +
+                        "Google API (bukan AOSP tanpa Google API). Kirim Log bootstrap untuk kami catat perangkatnya."
+                } else {
+                    "SEMUA varian proot gagal menjalankan /bin/sh — perangkat/kernel ini tidak kompatibel dengan proot (kirim Log bootstrap)"
+                }
+            )
             return out
         }
         prootVariant = won
@@ -1521,6 +1546,8 @@ class RuntimePlugin(private val context: Context) {
         val header = ByteArray(512)
         var bytesRead: Long = 0
         var extractedBytes: Long = 0 // byte isi entri terekstrak (tanpa header/padding)
+        var lastPct = -1 // J2: throttle — pct terakhir yang dipancarkan
+        var lastBytes = 0L // J2: byte terakhir yang dipancarkan
         while (true) {
             val n = readFully(gz, header)
             if (n < 512) break // EOF
@@ -1579,7 +1606,19 @@ class RuntimePlugin(private val context: Context) {
                 bytesRead += pad512(size)
                 if (typeFlag.isRegularFileFlag()) extractedBytes += size
             }
-            if (total > 0) onProgress(((bytesRead * 100 / total).toInt()).coerceIn(0, 99), extractedBytes)
+            // J2: throttle emit — callback dipanggil per entri tar (4210+
+            // entri rootfs) dulu memancarkan event identik berulang
+            // ("99% ekstraksi python3 153,9 MB" ×16). Emit hanya bila pct
+            // naik (>=1) atau byte terekstrak bertambah >= 8 MB.
+            val pctNow = if (total > 0) ((bytesRead * 100 / total).toInt()).coerceIn(0, 99) else 0
+            val mbStep = 8L * 1024 * 1024
+            if (total > 0 && (pctNow > lastPct || extractedBytes - lastBytes >= mbStep)) {
+                onProgress(pctNow, extractedBytes)
+                lastPct = pctNow
+                lastBytes = extractedBytes
+            } else if (total <= 0) {
+                onProgress(0, extractedBytes)
+            }
         }
         onProgress(100, extractedBytes)
     }
@@ -1987,9 +2026,16 @@ class RuntimePlugin(private val context: Context) {
             if (!prootShOk) {
                 // SEMUA varian proot gagal — akar masalah pasti; tampilkan
                 // baris galat varian pertama (exit+stderr) ke pengguna.
+                // J3: bila ada SIGSYS(159), pesan utamanya adalah blok
+                // kernel/ROM — supaya pengguna tahu ini bukan bug instalasi.
                 val firstFail = diag.firstOrNull { it.contains("GAGAL") || it.contains("TIMEOUT") }
                     ?: "tidak diketahui"
-                throw IllegalStateException("proot gagal menjalankan /bin/sh: $firstFail")
+                val sigsys = diag.any { it.contains("exit=159") }
+                throw IllegalStateException(
+                    if (sigsys) "proot diblokir kernel/ROM perangkat (SIGSYS/159): $firstFail" +
+                        " — coba perangkat lain / image Google API; kirim Log bootstrap"
+                    else "proot gagal menjalankan /bin/sh: $firstFail"
+                )
             }
             // sh gagal pada varian pemenang tapi opencode jalan → lanjut
             // (non-fatal, catat saja).

@@ -86,11 +86,17 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
   /// juga diperbarui supaya pengguna melihat tahap berjalan.
   void _onPermanentProgress(ProgressEvent ev) {
     if (!mounted) return;
-    final numbers = _progressNumbers(ev);
-    _logAdd(
-      '${ev.displayLabel} ${ev.pct}% — '
-      '${numbers ?? (ev.detail.isEmpty ? 'berjalan' : ev.detail)}',
-    );
+    // J2: saat _busy (instalasi/impor sedang berjalan), event progres
+    // ditangani langganan lokal install/impor yang memasang _busy=true —
+    // langganan permanen ini TIDAK menulis log lagi (dulu tiap baris
+    // tercetak 2×: "Mengekstrak 99%" ×16 dsb.).
+    if (!_busy) {
+      final numbers = _progressNumbers(ev);
+      _logAdd(
+        '${ev.displayLabel} ${ev.pct}% — '
+        '${numbers ?? (ev.detail.isEmpty ? 'berjalan' : ev.detail)}',
+      );
+    }
     // Event booting/repair hanya memperbarui kartu bila tidak ada
     // instalasi/impor yang sedang mengendalikan progresnya sendiri
     // (idempotent — event duplikat dari stream install tidak dobel).
@@ -112,6 +118,11 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
   }
 
   void _logAdd(String line) {
+    // J2: dedup — baris identik berurutan (progres tidak berubah, mis.
+    // "99% — ekstraksi python3: 153,9 MB") tidak dicetak ulang; hanya
+    // tetap waktu yang berjalan, isi tidak berubah.
+    final dup = _log.isNotEmpty && _log.last.endsWith(' $line');
+    if (dup) return;
     final stamp = DateTime.now().toIso8601String().substring(11, 19);
     // C4/D7: dipanggil dari konteks asinkron (impor/start/repair) —
     // setState setelah dispose melontarkan galat.
@@ -213,11 +224,15 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
       await for (final ev in stream) {
         // Baris angka jelas untuk log: byte/speed bila ada, kalau tidak
         // detail mentahnya (mis. "rootfs 45%").
-        final numbers = _progressNumbers(ev);
-        _logAdd(
-          '${ev.displayLabel} ${ev.pct}% — '
-          '${numbers ?? (ev.detail.isEmpty ? 'berjalan' : ev.detail)}',
-        );
+        // J2: log hanya saat angka/pct berubah (throttle; _logAdd juga
+        // men-dedup baris identik berurutan).
+        if (ev.pct != _pct || ev.detail != _detail) {
+          final numbers = _progressNumbers(ev);
+          _logAdd(
+            '${ev.displayLabel} ${ev.pct}% — '
+            '${numbers ?? (ev.detail.isEmpty ? 'berjalan' : ev.detail)}',
+          );
+        }
         setState(() {
           _stage = ev.stage;
           _rawStage = ev.rawStage;
@@ -586,11 +601,15 @@ class _RuntimeScreenState extends State<RuntimeScreen> {
     });
     _logAdd('Impor paket dimulai: ${file.name}.');
     final sub = _bridge.progressEvents().listen((ev) {
+      // J2: hanya tulis log saat angka/pct benar-benar berubah —
+      // _logAdd juga men-dedup baris identik berurutan (jaring ganda).
       final numbers = _progressNumbers(ev);
-      _logAdd(
-        '${ev.displayLabel} ${ev.pct}% — '
-        '${numbers ?? (ev.detail.isEmpty ? 'berjalan' : ev.detail)}',
-      );
+      if (ev.pct != _pct || ev.detail != _detail) {
+        _logAdd(
+          '${ev.displayLabel} ${ev.pct}% — '
+          '${numbers ?? (ev.detail.isEmpty ? 'berjalan' : ev.detail)}',
+        );
+      }
       setState(() {
         _stage = ev.stage;
         _rawStage = ev.rawStage;
